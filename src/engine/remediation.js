@@ -30,7 +30,7 @@ function compatibilityWrapper(name, target, oldParams, newParams) {
   }
 }
 
-function withDefaults(name, params, oldParams) {
+function withDefaults(name, params, oldParams, method) {
   const required = new Set((oldParams ?? []).map((p) => p.name))
   const signature = params.map((p) => {
     const type = p.type ? `: ${p.type}` : ''
@@ -40,7 +40,7 @@ function withDefaults(name, params, oldParams) {
     if (p.type === 'number') return `${p.name}${type} = 0`
     return `${p.name}?${type}`
   })
-  return `export function ${name}(${signature.join(', ')})`
+  return `${method ? '' : 'export function '}${name}(${signature.join(', ')})`
 }
 
 /** Add `field: <value of replacement>` to the new response literal. */
@@ -124,20 +124,50 @@ function schemaFix(f) {
 
 function fixFor(f, analyses) {
   const meta = f.meta
+  const symbol = meta.member ? `${meta.owner}.${meta.name}` : meta.name
+  const python = f.file?.endsWith('.py')
   switch (f.rule) {
+    case 'schema-drop-enum-value':
+      return {
+        title: `Move rows off ${code(`${meta.enumName}.${meta.value}`)} before removing it`,
+        detail: 'Stop writing the value, backfill existing rows, then drop it in a later migration.',
+      }
+    case 'component-props-removed':
+      return {
+        title: `Keep accepting ${meta.props.map(code).join(', ')} on ${code(`<${meta.name}>`)}, or update every usage`,
+        detail: 'TypeScript rejects the old prop at build time; plain JSX ignores it and renders without the value.',
+      }
+    case 'secret-file-committed':
+      return {
+        title: 'Rotate the leaked secrets and remove the file',
+        detail: 'Deleting the file in a later commit does not remove it from history.',
+        code: `git rm --cached ${f.file}\necho '${f.file.split('/').pop()}' >> .gitignore`,
+        lang: 'bash',
+      }
+    case 'method-removed':
+      return meta.replacement
+        ? {
+            title: `Keep ${code(symbol)} as a deprecated alias of ${code(meta.replacement)}`,
+            detail: 'Remove it once every caller has migrated.',
+            ...(python ? {} : { code: `/** @deprecated Use ${meta.replacement}. */\n${meta.name}(...args: Parameters<${meta.owner}['${meta.replacement}']>) {\n  return this.${meta.replacement}(...args)\n}`, lang: 'ts' }),
+          }
+        : { title: `Restore ${code(symbol)} or migrate its callers first`, detail: 'Removing a public method breaks every caller.' }
     case 'export-renamed':
       return { title: `Keep ${code(meta.name)} as a deprecated wrapper for ${code(meta.replacement)}`, detail: 'Remove it once every importer has migrated.', ...compatibilityWrapper(meta.name, meta.replacement, meta.oldParams, meta.newParams) }
     case 'export-removed':
       return { title: `Restore ${code(meta.name)} or migrate its importers first`, detail: 'Removing an export is a breaking change for every consumer.' }
     case 'signature-required-param':
-      return { title: `Make the new ${code(meta.name)} parameter optional`, detail: 'Existing callers keep working while they migrate.', code: withDefaults(meta.name, meta.newParams, meta.oldParams), lang: 'ts' }
+      return {
+        title: `Make the new ${code(symbol)} parameter optional`, detail: 'Existing callers keep working while they migrate.',
+        ...(python ? {} : { code: withDefaults(meta.name, meta.newParams, meta.oldParams, meta.member), lang: 'ts' }),
+      }
     case 'signature-reordered':
-      return { title: `Restore the parameter order of ${code(meta.name)}`, detail: 'Positional callers silently pass the wrong values.' }
+      return { title: `Restore the parameter order of ${code(symbol)}`, detail: 'Positional callers silently pass the wrong values.' }
     case 'signature-param-removed':
     case 'signature-type-changed':
-      return { title: `Update every ${code(`${meta.name}()`)} caller`, detail: f.detail }
+      return { title: `Update every ${code(`${symbol}()`)} caller`, detail: f.detail }
     case 'sync-to-async':
-      return { title: `Await ${code(`${meta.name}()`)} at every call site`, detail: 'A missing await turns results and errors into pending promises.' }
+      return { title: `Await ${code(`${symbol}()`)} at every call site`, detail: 'A missing await turns results and errors into pending promises.' }
     case 'type-shape-changed':
       return { title: `Update producers and consumers of ${code(meta.name)}`, detail: f.detail }
     case 'route-removed': {

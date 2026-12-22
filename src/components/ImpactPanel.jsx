@@ -199,7 +199,7 @@ function ScoreBreakdown({ score }) {
 export default function ImpactPanel({ result, tab, onTab, onSelect }) {
   const risks = result.findings.filter((f) => f.category !== 'hygiene')
   return (
-    <Panel className="flex min-h-64 flex-col" aria-label="Impact details">
+    <Panel className="flex min-h-64 shrink-0 flex-col" aria-label="Impact details">
       <div className="border-b border-line px-1.5 py-1.5">
         <Tabs
           value={tab}
