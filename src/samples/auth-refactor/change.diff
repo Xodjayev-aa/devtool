@@ -1,0 +1,145 @@
+diff --git a/services/api/package.json b/services/api/package.json
+index 5188ce0..343a7c8 100644
+--- a/services/api/package.json
++++ b/services/api/package.json
+@@ -1,12 +1,13 @@
+ {
+   "name": "@acme/api",
+-  "version": "3.2.0",
++  "version": "4.0.0",
+   "private": true,
+   "type": "module",
+   "dependencies": {
+     "@prisma/client": "^6.1.0",
++    "cookie-parser": "^1.4.7",
+     "express": "^4.21.2",
+-    "jsonwebtoken": "^8.5.1",
++    "jsonwebtoken": "^9.0.2",
+     "stripe": "^17.4.0"
+   }
+ }
+diff --git a/services/api/src/auth/token.ts b/services/api/src/auth/token.ts
+index 63c5e89..b1982df 100644
+--- a/services/api/src/auth/token.ts
++++ b/services/api/src/auth/token.ts
+@@ -1,18 +1,19 @@
+-import jwt from 'jsonwebtoken';
++import jwt, { type VerifyOptions } from 'jsonwebtoken';
+ 
+-const TOKEN_TTL = '7d';
++const ACCESS_TTL = '15m';
+ 
+ export interface SessionClaims {
+   sub: string;
+   role: 'customer' | 'admin';
++  sid: string;
+ }
+ 
+-export function signToken(userId: string, role: SessionClaims['role']) {
+-  return jwt.sign({ sub: userId, role }, process.env.JWT_SECRET!, {
+-    expiresIn: TOKEN_TTL,
++export function signAccessToken(userId: string, role: SessionClaims['role'], sessionId: string) {
++  return jwt.sign({ sub: userId, role, sid: sessionId }, process.env.JWT_ACCESS_SECRET!, {
++    expiresIn: ACCESS_TTL,
+   });
+ }
+ 
+-export function verifyToken(token: string): SessionClaims {
+-  return jwt.verify(token, process.env.JWT_SECRET!) as SessionClaims;
++export function verifyToken(token: string, options: VerifyOptions): SessionClaims {
++  return jwt.verify(token, process.env.JWT_ACCESS_SECRET!, options) as SessionClaims;
+ }
+diff --git a/services/api/src/middleware/requireAuth.ts b/services/api/src/middleware/requireAuth.ts
+index 1e42f73..241d07d 100644
+--- a/services/api/src/middleware/requireAuth.ts
++++ b/services/api/src/middleware/requireAuth.ts
+@@ -2,14 +2,13 @@ import type { Request, Response, NextFunction } from 'express';
+ import { verifyToken } from '../auth/token';
+ 
+ export function requireAuth(req: Request, res: Response, next: NextFunction) {
+-  const header = req.headers.authorization ?? '';
+-  const token = header.replace(/^Bearer\s+/i, '');
+-  if (!token) return res.status(401).json({ error: 'missing_token' });
++  const token = req.cookies?.session;
++  if (!token) return res.status(401).json({ error: 'missing_session' });
+ 
+   try {
+-    req.user = verifyToken(token);
++    req.user = verifyToken(token, { algorithms: ['HS256'] });
+     next();
+   } catch {
+-    res.status(401).json({ error: 'invalid_token' });
++    res.status(401).json({ error: 'invalid_session' });
+   }
+ }
+diff --git a/services/api/src/routes/auth.ts b/services/api/src/routes/auth.ts
+index bf5d734..4e64971 100644
+--- a/services/api/src/routes/auth.ts
++++ b/services/api/src/routes/auth.ts
+@@ -1,6 +1,6 @@
+ import { Router } from 'express';
+-import { signToken } from '../auth/token';
+-import { requireAuth } from '../middleware/requireAuth';
++import { randomUUID } from 'node:crypto';
++import { signAccessToken } from '../auth/token';
+ import { verifyPassword } from '../auth/password';
+ import { prisma } from '../db/client';
+ 
+@@ -13,11 +13,19 @@ authRouter.post('/api/auth/login', async (req, res) => {
+     return res.status(401).json({ error: 'invalid_credentials' });
+   }
+ 
+-  const token = signToken(user.id, user.role);
+-  res.json({ token, user: { id: user.id, email: user.email } });
++  const session = await prisma.session.create({
++    data: { userId: user.id, refreshToken: randomUUID() },
++  });
++  const accessToken = signAccessToken(user.id, user.role, session.id);
++  res.cookie('session', accessToken, { httpOnly: true, sameSite: 'lax', secure: true });
++  res.json({ accessToken, refreshToken: session.refreshToken, user: { id: user.id, email: user.email } });
+ });
+ 
+-authRouter.post('/api/auth/refresh-token', requireAuth, async (req, res) => {
+-  const token = signToken(req.user.sub, req.user.role);
+-  res.json({ token });
++authRouter.post('/api/auth/refresh', async (req, res) => {
++  const { refreshToken } = req.body;
++  const session = await prisma.session.findUnique({ where: { refreshToken }, include: { user: true } });
++  if (!session) return res.status(401).json({ error: 'invalid_refresh_token' });
++
++  const accessToken = signAccessToken(session.user.id, session.user.role, session.id);
++  res.json({ accessToken });
+ });
+diff --git a/services/api/src/routes/payments.ts b/services/api/src/routes/payments.ts
+index af1a9d2..1c470d2 100644
+--- a/services/api/src/routes/payments.ts
++++ b/services/api/src/routes/payments.ts
+@@ -7,20 +7,19 @@ const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
+ export const paymentsRouter = Router();
+ 
+ paymentsRouter.post('/api/payments/charge', requireAuth, async (req, res) => {
+-  const { amount, currency } = req.body;
+-  if (!amount || amount < 50) return res.status(400).json({ error: 'invalid_amount' });
++  const { amountCents, currency, idempotencyKey } = req.body;
++  if (!amountCents || amountCents < 50) return res.status(400).json({ error: 'invalid_amount' });
++  if (!idempotencyKey) return res.status(400).json({ error: 'missing_idempotency_key' });
+ 
+-  const intent = await stripe.paymentIntents.create({ amount, currency });
++  const intent = await stripe.paymentIntents.create({ amount: amountCents, currency }, { idempotencyKey });
+   const payment = await prisma.payment.create({
+-    data: { userId: req.user.sub, amount, currency, stripeId: intent.id },
++    data: { userId: req.user.sub, amount: amountCents, currency, stripeId: intent.id },
+   });
+-  res.json({ id: payment.id, status: intent.status });
++  res.json({ paymentId: payment.id, status: intent.status, clientSecret: intent.client_secret });
+ });
+ 
+-paymentsRouter.get('/api/payments/:id', requireAuth, async (req, res) => {
+-  const payment = await prisma.payment.findFirst({
+-    where: { id: req.params.id, userId: req.user.sub },
+-  });
++paymentsRouter.get('/api/payments/:id', async (req, res) => {
++  const payment = await prisma.payment.findUnique({ where: { id: req.params.id } });
+   if (!payment) return res.status(404).json({ error: 'not_found' });
+   res.json(payment);
+ });
