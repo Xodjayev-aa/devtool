@@ -1,0 +1,127 @@
+// === file: services/api/src/app.ts ===
+import express from 'express';
+import { authRouter } from './routes/auth';
+import { paymentsRouter } from './routes/payments';
+
+export const app = express();
+app.use(express.json());
+app.use(authRouter);
+app.use(paymentsRouter);
+
+// === file: apps/web/src/lib/apiClient.ts ===
+import axios from 'axios';
+
+export const api = axios.create({ baseURL: import.meta.env.VITE_API_URL });
+
+api.interceptors.request.use((config) => {
+  const token = localStorage.getItem('token');
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+
+export async function refreshSession() {
+  const { data } = await api.post('/api/auth/refresh-token');
+  localStorage.setItem('token', data.token);
+}
+
+// === file: apps/web/src/features/auth/LoginForm.tsx ===
+import { useState } from 'react';
+import { api } from '../../lib/apiClient';
+
+export function LoginForm({ onSuccess }: { onSuccess: () => void }) {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    const { data } = await api.post('/api/auth/login', { email, password });
+    localStorage.setItem('token', data.token);
+    onSuccess();
+  }
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <label htmlFor="email">Email</label>
+      <input id="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+      <label htmlFor="password">Password</label>
+      <input id="password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+      <button type="submit">Sign in</button>
+    </form>
+  );
+}
+
+// === file: apps/web/src/features/checkout/CheckoutButton.tsx ===
+import { useState } from 'react';
+import { api } from '../../lib/apiClient';
+
+export function CheckoutButton({ total, currency }: { total: number; currency: string }) {
+  const [pending, setPending] = useState(false);
+
+  async function pay() {
+    setPending(true);
+    const { data } = await api.post('/api/payments/charge', { amount: total, currency });
+    window.location.assign(`/orders/${data.id}`);
+  }
+
+  return (
+    <button onClick={pay} disabled={pending}>
+      Pay now
+    </button>
+  );
+}
+
+// === file: apps/web/src/features/orders/OrderStatus.tsx ===
+import { useEffect, useState } from 'react';
+import { api } from '../../lib/apiClient';
+
+export function OrderStatus({ paymentId }: { paymentId: string }) {
+  const [status, setStatus] = useState('pending');
+
+  useEffect(() => {
+    api.get(`/api/payments/${paymentId}`).then((res) => setStatus(res.data.status));
+  }, [paymentId]);
+
+  return <span data-testid="order-status">{status}</span>;
+}
+
+// === file: apps/mobile/src/screens/signIn.ts ===
+import * as SecureStore from 'expo-secure-store';
+import { API_URL } from '../config';
+
+export async function signIn(email: string, password: string) {
+  const res = await fetch(`${API_URL}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+  const { token } = await res.json();
+  await SecureStore.setItemAsync('token', token);
+}
+
+// === file: services/billing/src/jobs/reconcile.ts ===
+import { verifyToken } from '../../../api/src/auth/token';
+import { prisma } from '../../../api/src/db/client';
+
+export async function reconcile(jobToken: string) {
+  const claims = verifyToken(jobToken);
+  if (claims.role !== 'admin') throw new Error('forbidden');
+
+  const pending = await prisma.payment.findMany({ where: { status: 'pending' } });
+  return pending.length;
+}
+
+// === file: services/notifications/src/consumers/receipts.ts ===
+import { signToken } from '@acme/api/auth/token';
+
+export async function sendReceipt(userId: string, paymentId: string) {
+  const token = signToken(userId, 'customer');
+  const res = await fetch(`${process.env.API_URL}/api/payments/${paymentId}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return res.json();
+}
+
+# === file: .env.example ===
+DATABASE_URL=postgresql://localhost:5432/checkout
+JWT_SECRET=change-me
+STRIPE_SECRET_KEY=sk_test_change_me

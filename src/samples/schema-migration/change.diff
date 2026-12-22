@@ -1,0 +1,89 @@
+diff --git a/prisma/migrations/20261218093000_tenant_orders/migration.sql b/prisma/migrations/20261218093000_tenant_orders/migration.sql
+new file mode 100644
+index 0000000..a8ef822
+--- /dev/null
++++ b/prisma/migrations/20261218093000_tenant_orders/migration.sql
+@@ -0,0 +1,9 @@
++-- Multi-tenant orders and user email cleanup
++ALTER TABLE users RENAME COLUMN email TO email_address;
++ALTER TABLE users DROP COLUMN legacy_plan;
++
++ALTER TABLE orders ADD COLUMN tenant_id uuid NOT NULL;
++ALTER TABLE orders ALTER COLUMN total TYPE bigint USING (total * 100)::bigint;
++CREATE INDEX orders_tenant_id_idx ON orders (tenant_id);
++
++DROP TABLE coupons;
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 2cb9b8f..493fe29 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -4,10 +4,9 @@ datasource db {
+ }
+ 
+ model User {
+-  id         String  @id @default(cuid())
+-  email      String  @unique
+-  legacyPlan String? @map("legacy_plan")
+-  orders     Order[]
++  id           String  @id @default(cuid())
++  emailAddress String  @unique @map("email_address")
++  orders       Order[]
+ 
+   @@map("users")
+ }
+@@ -15,17 +14,12 @@ model User {
+ model Order {
+   id        String   @id @default(cuid())
+   userId    String   @map("user_id")
+-  total     Decimal
++  tenantId  String   @map("tenant_id") @db.Uuid
++  total     BigInt
+   status    String   @default("open")
+   createdAt DateTime @default(now()) @map("created_at")
+   user      User     @relation(fields: [userId], references: [id])
+ 
++  @@index([tenantId])
+   @@map("orders")
+ }
+-
+-model Coupon {
+-  code       String @id
+-  percentOff Int    @map("percent_off")
+-
+-  @@map("coupons")
+-}
+diff --git a/services/api/src/repositories/userRepository.ts b/services/api/src/repositories/userRepository.ts
+index 94b8b72..e3aaa3b 100644
+--- a/services/api/src/repositories/userRepository.ts
++++ b/services/api/src/repositories/userRepository.ts
+@@ -1,7 +1,7 @@
+ import { prisma } from '../db/client';
+ 
+-export function findByEmail(email: string) {
+-  return prisma.user.findUnique({ where: { email } });
++export function findByEmailAddress(emailAddress: string) {
++  return prisma.user.findUnique({ where: { emailAddress } });
+ }
+ 
+ export function findById(id: string) {
+diff --git a/services/api/src/routes/orders.ts b/services/api/src/routes/orders.ts
+index 61b053f..1fed5f6 100644
+--- a/services/api/src/routes/orders.ts
++++ b/services/api/src/routes/orders.ts
+@@ -6,14 +6,8 @@ export const ordersRouter = Router();
+ 
+ ordersRouter.get('/api/orders', requireAuth, async (req, res) => {
+   const orders = await prisma.order.findMany({
+-    where: { userId: req.user.sub },
++    where: { userId: req.user.sub, tenantId: req.user.tenantId },
+     orderBy: { createdAt: 'desc' },
+   });
+-  res.json({ orders: orders.map((o) => ({ id: o.id, total: o.total, status: o.status })) });
+-});
+-
+-ordersRouter.get('/api/coupons/:code', async (req, res) => {
+-  const coupon = await prisma.coupon.findUnique({ where: { code: req.params.code } });
+-  if (!coupon) return res.status(404).json({ error: 'unknown_coupon' });
+-  res.json({ percentOff: coupon.percentOff });
++  res.json({ orders: orders.map((o) => ({ id: o.id, total: Number(o.total), status: o.status })) });
+ });

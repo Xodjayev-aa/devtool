@@ -1,0 +1,102 @@
+// === file: services/api/src/app.ts ===
+import express from 'express';
+import { ordersRouter } from './routes/orders';
+
+export const app = express();
+app.use(express.json());
+app.use(ordersRouter);
+
+// === file: services/auth/src/lookupUser.ts ===
+import { findByEmail } from '@acme/api/repositories/userRepository';
+
+export async function lookupUser(email: string) {
+  const user = await findByEmail(email.toLowerCase());
+  return user?.id ?? null;
+}
+
+// === file: services/billing/src/jobs/replacementOrder.ts ===
+import { prisma } from '@acme/api/db/client';
+
+export async function createReplacementOrder(userId: string, total: number) {
+  return prisma.order.create({
+    data: { userId, total, status: 'replacement' },
+  });
+}
+
+// === file: services/notifications/src/jobs/weeklyDigest.ts ===
+import { prisma } from '@acme/api/db/client';
+
+export async function weeklyDigest() {
+  const coupons = await prisma.coupon.findMany({ take: 3 });
+  const users = await prisma.user.findMany({ select: { email: true } });
+  return users.map((user) => ({ to: user.email, coupons }));
+}
+
+// === file: services/reports/src/revenue.ts ===
+import { db } from './db';
+
+export async function monthlyRevenue(month: string) {
+  const { rows } = await db.query(
+    `SELECT u.email, SUM(o.total) AS revenue
+       FROM orders o
+       JOIN users u ON u.id = o.user_id
+      WHERE date_trunc('month', o.created_at) = $1
+      GROUP BY u.email`,
+    [month],
+  );
+  return rows;
+}
+
+# === file: services/marketing/export_contacts.py ===
+import csv
+from db import connection
+
+def export_contacts(path):
+    with connection() as conn, open(path, "w") as out:
+        rows = conn.execute("SELECT email, legacy_plan FROM users WHERE legacy_plan IS NOT NULL")
+        csv.writer(out).writerows(rows)
+
+// === file: apps/web/src/features/orders/OrderTable.tsx ===
+import { useEffect, useState } from 'react';
+import { api } from '../../lib/apiClient';
+
+export function OrderTable() {
+  const [orders, setOrders] = useState<{ id: string; total: number }[]>([]);
+
+  useEffect(() => {
+    api.get('/api/orders').then((res) => setOrders(res.data.orders));
+  }, []);
+
+  return (
+    <table data-testid="order-table">
+      <tbody>
+        {orders.map((order) => (
+          <tr key={order.id}>
+            <td>{order.id}</td>
+            <td>${order.total.toFixed(2)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+// === file: apps/web/src/features/checkout/CouponInput.tsx ===
+import { useState } from 'react';
+import { api } from '../../lib/apiClient';
+
+export function CouponInput({ onApply }: { onApply: (percentOff: number) => void }) {
+  const [code, setCode] = useState('');
+
+  async function apply() {
+    const { data } = await api.get(`/api/coupons/${code}`);
+    onApply(data.percentOff);
+  }
+
+  return (
+    <div>
+      <input aria-label="Coupon code" value={code} onChange={(e) => setCode(e.target.value)} />
+      <button onClick={apply}>Apply</button>
+    </div>
+  );
+}
