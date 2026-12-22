@@ -3,9 +3,9 @@ import {
   emptySymbols, extractSide, findCallSites, formatParams, nextRoutePath, requiredParams,
 } from './extract.js'
 import {
-  basename, columnKey, importResolvesTo, pairRenames, routeKey, tableKey,
+  basename, columnKey, importResolvesTo, pairRenames, routeKey, splitTopLevel, tableKey,
 } from './lex.js'
-import { mergeOperations, prismaModels, prismaOperations, sqlOperations, sqlStatements } from './schema.js'
+import { mergeOperations, prismaEnums, prismaModels, prismaOperations, removedEnumValues, sqlOperations, sqlStatements } from './schema.js'
 
 export const AUTH_MIDDLEWARE = /auth|guard|protect|session|jwt|permission|require(user|login|admin|role)|is(admin|logged)|login_required|current_user/i
 const RATE_LIMIT = /rate.?limit|throttle/i
@@ -60,9 +60,65 @@ export function applyMounts(analyses, sources) {
 // ---------------------------------------------------------------------------
 
 const byName = (items) => new Map([...items].reverse().map((item) => [item.name, item]))
+/** Methods are keyed by their class, so `create` on two classes stays two functions. */
+const byQualifiedName = (items) => new Map([...items].reverse().map((item) => [item.owner ? `${item.owner}.${item.name}` : item.name, item]))
 const paramShape = (params) => params.map((p) => `${p.name}:${p.type}:${p.optional}:${p.hasDefault}:${p.rest}`).join('|')
 
-function detectSymbols({ file, old, next }, add) {
+/** Public methods that the diff removes or renames while their class stays. */
+function detectRemovedMethods({ file, next, added }, oldFns, newFns, add) {
+  const gone = new Map()
+  for (const [id, fn] of oldFns) {
+    if (!fn.method || !fn.owner || fn.hidden || fn.name === 'constructor' || newFns.has(id)) continue
+    // Without the class on the new side, the whole class went away, which is reported as an export.
+    if (!next.functions.some((f) => f.owner === fn.owner) && !next.exports.some((e) => e.name === fn.owner)) continue
+    // Still declared in another form, for example turned into an arrow property.
+    if (added.some((l) => new RegExp(`^\\s*(?:(?:public|static|readonly|async|override)\\s+)*${fn.name.replace(/\$/g, '\\$')}\\s*[=:(<]`).test(l.text))) continue
+    gone.set(fn.owner, [...(gone.get(fn.owner) ?? []), fn])
+  }
+  for (const [owner, methods] of gone) {
+    const introduced = [...newFns].filter(([id, f]) => f.owner === owner && !oldFns.has(id)).map(([, f]) => f.name)
+    const renames = pairRenames(methods.map((f) => f.name), introduced)
+    for (const fn of methods) {
+      const target = renames.get(fn.name) ?? null
+      add({
+        rule: 'method-removed', severity: 'high', category: 'api', breaking: true,
+        title: target ? `Method ${code(`${owner}.${fn.name}`)} renamed to ${code(target)}` : `Method ${code(`${owner}.${fn.name}`)} removed`,
+        detail: `Every ${code(`.${fn.name}()`)} call on ${code(owner)} stops working.`,
+        file: file.path, line: fn.line, before: fn.text, after: null,
+        subject: { type: 'symbol', file: file.path, name: fn.name }, meta: { name: fn.name, owner, member: true, replacement: target },
+      })
+    }
+  }
+}
+
+/**
+ * Destructured parameters are compared by the keys they read, not by their source text:
+ * adding a key is not the same as dropping the parameter.
+ */
+function alignPatterns(before, after, component) {
+  const isPattern = (p) => p?.name.startsWith('{')
+  const entries = (p) => splitTopLevel(p.name.slice(1, -1)).map((part) => part.trim()).filter(Boolean)
+  const keys = (parts) => parts.filter((part) => !part.startsWith('...')).map((part) => part.match(/^[\w$]+/)?.[0]).filter(Boolean)
+  const removedKeys = []
+  const addedKeys = []
+  const params = after.map((p, i) => {
+    const previous = before[i]
+    if (!isPattern(p) || !isPattern(previous)) return p
+    const oldKeys = keys(entries(previous))
+    const newKeys = keys(entries(p))
+    // A rest element still receives whatever is no longer named. A named type such as a framework's
+    // request context belongs to someone else, so reading less of it breaks no caller.
+    const ownContract = component || !previous.type || previous.type.startsWith('{')
+    if (ownContract && !entries(p).some((part) => part.startsWith('...'))) removedKeys.push(...oldKeys.filter((k) => !newKeys.includes(k)))
+    addedKeys.push(...newKeys.filter((k) => !oldKeys.includes(k)))
+    const inline = previous.type?.startsWith('{') || p.type?.startsWith('{')
+    return { ...p, name: previous.name, type: inline ? previous.type : p.type }
+  })
+  return { params, removedKeys, addedKeys }
+}
+
+function detectSymbols(analysis, add) {
+  const { file, old, next } = analysis
   if (!['js', 'python'].includes(file.language) || file.status === 'added' || file.status === 'snippet') return
   // Migrations are run by the migration tool, not imported, so renaming one breaks no importer.
   if (file.status === 'renamed' && !/(^|\/)migrations?\//.test(file.path)) {
@@ -73,8 +129,9 @@ function detectSymbols({ file, old, next }, add) {
       file: file.path, line: 1, subject: { type: 'file', file: file.path }, meta: { from: file.oldPath },
     })
   }
-  const oldFns = byName(old.functions)
-  const newFns = byName(next.functions)
+  const oldFns = byQualifiedName(old.functions)
+  const newFns = byQualifiedName(next.functions)
+  detectRemovedMethods(analysis, oldFns, newFns, add)
   const oldExports = byName(old.exports)
   const newExports = byName(next.exports)
   // A Next.js route handler is an export too; its removal is already reported as a removed route.
@@ -108,32 +165,53 @@ function detectSymbols({ file, old, next }, add) {
     })
   }
 
-  for (const [name, before] of oldFns) {
-    const after = newFns.get(name)
-    if (!after || !(before.exported || after.exported || oldExports.has(name) || newExports.has(name))) continue
+  for (const [id, before] of oldFns) {
+    const after = newFns.get(id)
+    const { name } = before
+    const member = !!(before.method && before.owner)
+    const surface = member
+      ? name !== 'constructor' && !before.hidden && !after?.hidden
+      : before.exported || after?.exported || oldExports.has(name) || newExports.has(name)
+    if (!after || !surface) continue
+    const label = member ? id : name
     if (!before.changed && !after.changed) continue
     const asyncChanged = !!before.async !== !!after.async
-    if (paramShape(before.params) === paramShape(after.params) && !asyncChanged) continue
+    const component = !member && /\.(tsx|jsx)$/.test(file.path) && /^[A-Z]/.test(name)
+    const { params, removedKeys, addedKeys } = alignPatterns(before.params, after.params, component)
+    if (paramShape(before.params) === paramShape(params) && !asyncChanged && !removedKeys.length) continue
 
     const oldNames = before.params.map((p) => p.name)
-    const newNames = after.params.map((p) => p.name)
-    const positionalRename = (p, i) => !newNames.includes(p.name) && after.params[i] && !oldNames.includes(after.params[i].name) && after.params[i].type === p.type
+    const newNames = params.map((p) => p.name)
+    const positionalRename = (p, i) => !newNames.includes(p.name) && params[i] && !oldNames.includes(params[i].name) && params[i].type === p.type
     const dropped = before.params.filter((p, i) => !newNames.includes(p.name) && !positionalRename(p, i))
-    const introduced = after.params.filter((p, i) => !oldNames.includes(p.name) && !(before.params[i] && positionalRename(before.params[i], i)))
+    const introduced = params.filter((p, i) => !oldNames.includes(p.name) && !(before.params[i] && positionalRename(before.params[i], i)))
     const shared = oldNames.filter((n) => newNames.includes(n))
     const reordered = shared.some((n, i) => newNames.filter((x) => oldNames.includes(x))[i] !== n)
-    const retyped = after.params.filter((p) => before.params.some((q) => q.name === p.name && q.type && p.type && q.type !== p.type))
-    const moreRequired = requiredParams(after.params).length > requiredParams(before.params).length
-    const newlyRequired = requiredParams(after.params).filter((p) => !requiredParams(before.params).some((q) => q.name === p.name))
+    const retyped = params.filter((p) => before.params.some((q) => q.name === p.name && q.type && p.type && q.type !== p.type))
+    const moreRequired = requiredParams(params).length > requiredParams(before.params).length
+    const newlyRequired = requiredParams(params).filter((p) => !requiredParams(before.params).some((q) => q.name === p.name))
 
     let change = null
-    if (moreRequired) change = { rule: 'signature-required-param', severity: 'high', breaking: true, title: `${code(name)} now requires ${list(newlyRequired.map((p) => p.name))}` }
-    else if (reordered) change = { rule: 'signature-reordered', severity: 'high', breaking: true, title: `${code(name)} parameters were reordered` }
-    else if (dropped.length) change = { rule: 'signature-param-removed', severity: 'medium', breaking: true, title: `${code(name)} no longer accepts ${list(dropped.map((p) => p.name))}` }
-    else if (retyped.length) change = { rule: 'signature-type-changed', severity: 'medium', breaking: true, title: `${code(name)} parameter types changed` }
-    else if (introduced.length) change = { rule: 'signature-optional-param', severity: 'low', breaking: false, title: `${code(name)} accepts new optional ${list(introduced.map((p) => p.name))}` }
+    if (component && removedKeys.length) {
+      const renames = pairRenames(removedKeys, addedKeys, 0)
+      change = {
+        rule: 'component-props-removed', severity: 'high', breaking: true,
+        title: removedKeys.length === 1 && renames.size
+          ? `${code(`<${name}>`)} prop ${code(removedKeys[0])} replaced by ${code(renames.get(removedKeys[0]))}`
+          : `${code(`<${name}>`)} no longer reads ${list(removedKeys)}`,
+      }
+    } else if (moreRequired) change = { rule: 'signature-required-param', severity: 'high', breaking: true, title: `${code(label)} now requires ${list(newlyRequired.map((p) => p.name))}` }
+    else if (reordered) change = { rule: 'signature-reordered', severity: 'high', breaking: true, title: `${code(label)} parameters were reordered` }
+    else if (dropped.length) change = { rule: 'signature-param-removed', severity: 'medium', breaking: true, title: `${code(label)} no longer accepts ${list(dropped.map((p) => p.name))}` }
+    else if (removedKeys.length) change = { rule: 'signature-param-removed', severity: 'medium', breaking: true, title: `${code(label)} no longer reads ${list(removedKeys)}` }
+    else if (retyped.length) change = { rule: 'signature-type-changed', severity: 'medium', breaking: true, title: `${code(label)} parameter types changed` }
+    else if (introduced.length) change = { rule: 'signature-optional-param', severity: 'low', breaking: false, title: `${code(label)} accepts new optional ${list(introduced.map((p) => p.name))}` }
 
-    const meta = { name, oldParams: before.params, newParams: after.params, required: requiredParams(after.params).length }
+    const meta = {
+      name, oldParams: before.params, newParams: after.params, required: requiredParams(after.params).length,
+      ...(member ? { member, owner: before.owner, namedOwner: before.namedOwner } : {}),
+      ...(removedKeys.length ? { props: removedKeys } : {}),
+    }
     const shared_ = { category: 'api', file: file.path, line: after.line, before: before.text, after: after.text, subject: { type: 'symbol', file: file.path, name }, meta }
     if (change) {
       add({
@@ -148,7 +226,7 @@ function detectSymbols({ file, old, next }, add) {
         rule: after.async ? 'sync-to-async' : 'async-to-sync',
         severity: after.async ? 'high' : 'low',
         breaking: after.async,
-        title: after.async ? `${code(name)} is now async` : `${code(name)} is no longer async`,
+        title: after.async ? `${code(label)} is now async` : `${code(label)} is no longer async`,
         detail: after.async ? 'Callers that use the return value synchronously now receive a Promise.' : 'Callers can stop awaiting it.',
       })
     }
@@ -614,6 +692,7 @@ function schemaFinding(op) {
 function detectSchema(analyses, add, { sources }) {
   const sqlOps = []
   const prismaOps = []
+  const enumChanges = []
   let hasMigration = false
   for (const analysis of analyses) {
     const { file, added } = analysis
@@ -627,8 +706,16 @@ function detectSchema(analyses, add, { sources }) {
         if (statement) sqlOps.push(...sqlOperations({ text: statement.replace(/;\s*$/, ''), line: line.no }).map((op) => ({ ...op, file: file.path })))
       }
     } else if (file.language === 'prisma') {
-      const ops = prismaOperations(prismaModels(segmentsOf(file, 'old')), prismaModels(segmentsOf(file, 'new')))
+      const models = prismaModels(segmentsOf(file, 'old'))
+      const ops = prismaOperations(models, prismaModels(segmentsOf(file, 'new')))
       prismaOps.push(...ops.map((op) => ({ ...op, file: file.path })))
+      for (const change of removedEnumValues(prismaEnums(segmentsOf(file, 'old')), prismaEnums(segmentsOf(file, 'new')))) {
+        // Columns typed with the enum, plus the conventional names: `OrderStatus` is often `status`.
+        const typed = [...models.values()].flatMap((m) => [...m.fields.values()].filter((f) => f.type === change.enumName).map((f) => f.name))
+        const camel = change.enumName[0].toLowerCase() + change.enumName.slice(1)
+        const lastWord = change.enumName.match(/[A-Z][a-z0-9]*$/)?.[0].toLowerCase() ?? camel
+        enumChanges.push({ ...change, file: file.path, fields: unique([...typed, camel, lastWord]) })
+      }
     }
   }
   const operations = mergeOperations(sqlOps, prismaOps)
@@ -637,9 +724,19 @@ function detectSchema(analyses, add, { sources }) {
     if (finding) add(finding)
   }
 
-  if (prismaOps.some((op) => op.kind !== 'add-constraint') && !hasMigration) {
-    const file = prismaOps[0].file
-    add({ rule: 'schema-without-migration', severity: 'medium', category: 'data', title: 'Schema changed without a migration', detail: 'Deploying this leaves the database out of sync with the ORM client.', file, line: prismaOps[0].line, subject: { type: 'file', file } })
+  for (const { enumName, value, file, line, fields } of enumChanges) {
+    add({
+      rule: 'schema-drop-enum-value', severity: 'high', category: 'data', breaking: true,
+      title: `Enum value ${code(`${enumName}.${value}`)} removed`,
+      detail: 'The migration fails while any row still holds it, and code that writes it is rejected.',
+      file, line, before: value, after: null, subject: { type: 'file', file }, meta: { enumName, value, fields },
+    })
+  }
+
+  const unmigrated = [...prismaOps.filter((op) => op.kind !== 'add-constraint'), ...enumChanges]
+  if (unmigrated.length && !hasMigration) {
+    const { file, line } = unmigrated[0]
+    add({ rule: 'schema-without-migration', severity: 'medium', category: 'data', title: 'Schema changed without a migration', detail: 'Deploying this leaves the database out of sync with the ORM client.', file, line, subject: { type: 'file', file } })
   }
 
   // Tables that new code queries but nothing before it did, and no migration creates.
@@ -696,15 +793,52 @@ function detectUnitChanges(analyses, operations, add) {
 const PATTERNS = [
   { rule: 'secret-committed', severity: 'critical', pattern: /\b(sk_live_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|xox[baprs]-[A-Za-z0-9-]{10,})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----/, title: 'Live credential committed', detail: 'Rotate it now; it stays in git history even after removal.' },
   { rule: 'tls-disabled', severity: 'critical', pattern: /rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0|\bverify\s*=\s*False\b/, title: 'TLS certificate verification disabled', detail: 'Connections are open to man-in-the-middle attacks.' },
-  { rule: 'hardcoded-secret', severity: 'high', pattern: /(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\w*\s*[:=]\s*['"](?=[^'"]*\d)(?=[^'"]*[A-Za-z])[A-Za-z0-9+/_=.-]{12,}['"]/i, exclude: /process\.env|example|change[_-]?me|placeholder|dummy|xxxx|test/i, title: 'Possible hard-coded credential', detail: 'Load secrets from the environment or a secret manager.' },
+  // A quoted value without spaces that mixes letters with digits or symbols; labels and regexes are excluded.
+  { rule: 'hardcoded-secret', severity: 'high', pattern: /(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)\w*['"]?\s*[:=]\s*['"](?=[^'"\s]*[A-Za-z])(?=[^'"\s]*[\d!@#$%^&*])[^'"\s]{8,}['"]/i, exclude: /process\.env|example|change[_-]?me|placeholder|dummy|xxxx|test|\$\{|\(\?|\\[dwsb]|[=:]\s*['"](?:\^|https?:\/\/(?![^'"\/]*@)|\.{0,2}\/[a-z]|#[a-z])/i, title: 'Possible hard-coded credential', detail: 'Load secrets from the environment or a secret manager.' },
+  { rule: 'command-injection', severity: 'critical', pattern: /(?<![\w$.])(?:child_process\.)?(?:exec|execSync)\s*\(\s*(?:`[^`]*\$\{\s*(?:req|request|ctx|params|query|body)\b|(['"])(?:(?!\1).)*\1\s*\+\s*(?:req|request|ctx|params|query|body)\b)/, title: 'Shell command built from request input', detail: 'Input such as `; rm -rf /` runs on the server. Use `execFile` with an argument array.' },
+  { rule: 'command-injection', severity: 'high', pattern: /(?<![\w$.])(?:child_process\.)?(?:exec|execSync)\s*\(\s*(?:`[^`]*\$\{|(['"])(?:(?!\1).)*\1\s*\+\s*[A-Za-z_$])|\bos\.system\s*\(\s*f['"]|\bsubprocess\.\w+\s*\(\s*f['"].*shell\s*=\s*True/, title: 'Shell command built by string interpolation', detail: 'Any shell metacharacter in the value runs as a command. Pass arguments as an array, without a shell.' },
+  { rule: 'reflected-xss', severity: 'high', pattern: /\bres(?:ponse)?(?:\.status\([^)]*\))?\.(?:send|write|end)\s*\(\s*`[^`]*<[^`]*\$\{\s*(?:req|request)\./, title: 'Request input written into HTML', detail: 'A crafted link runs script in the visitor’s browser. Escape the value or render it through a template.' },
   // Tagged templates such as $queryRaw`…` or sql`…` bind their values, so they are excluded.
   { rule: 'sql-injection', severity: 'critical', pattern: /(SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{\s*(req|request|params|query|body)\b/i, exclude: /(\$queryRaw|\$executeRaw|\bsql)\s*(<[^`]*>)?\s*`/, title: 'SQL built by interpolating request input', detail: 'Any caller can rewrite the query. Use bound parameters instead of string interpolation.' },
+  // Python f-strings: a SQL statement built anywhere, or anything interpolated straight into execute().
+  { rule: 'sql-injection', severity: 'high', pattern: /(?<![\w$])[fF](['"]{1,3})\s*(?:SELECT\s.*\bFROM\b|INSERT\s+INTO\b|UPDATE\s.*\bSET\b|DELETE\s+FROM\b)(?:(?!\1).)*\{/, title: 'SQL built with an f-string', detail: 'Values are pasted into the query text. Pass them as parameters: `execute(sql, (value,))`.' },
+  { rule: 'sql-injection', severity: 'high', pattern: /\.execute(?:many|script)?\s*\(\s*(?:text\s*\(\s*)?[fF](['"]{1,3})\s*(?:select|insert|update|delete|with)\b(?:(?!\1).)*\{/i, title: 'SQL built with an f-string', detail: 'Values are pasted into the query text. Pass them as parameters: `execute(sql, (value,))`.' },
   { rule: 'sql-injection', severity: 'high', pattern: /\$(queryRawUnsafe|executeRawUnsafe)\s*\(/, title: 'Raw unsafe query added', detail: 'The string runs as written. Pass values as bound parameters, or use `$queryRaw`.' },
+  { rule: 'code-eval', severity: 'critical', pattern: /(?<![\w$.])eval\s*\(\s*(?:req|request|ctx)\./, title: 'Request input passed to eval', detail: 'Any caller can run code on the server. Parse the input instead of evaluating it.' },
   { rule: 'code-eval', severity: 'high', pattern: /(?<![\w$.])eval\s*\(|\bnew\s+Function\s*\(/, title: 'Dynamic code execution added', detail: 'eval / new Function on any external input is remote code execution.' },
   { rule: 'cors-wildcard', severity: 'high', pattern: /origin\s*:\s*['"]\*['"]|Access-Control-Allow-Origin['"]\s*,\s*['"]\*['"]/, title: 'CORS opened to every origin', detail: 'Any website can call this API from a user’s browser.' },
   { rule: 'sensitive-log', severity: 'medium', pattern: /console\.(log|info|debug|warn|error)\([^)]*\b(password|passwd|secret|apiKey|authorization|refreshToken|accessToken)\b/i, title: 'Credential written to logs', detail: 'Redact secrets before logging.' },
   { rule: 'unsafe-html', severity: 'medium', pattern: /dangerouslySetInnerHTML|\.innerHTML\s*=/, title: 'Raw HTML injection point', detail: 'Sanitise the input or render it as text to avoid XSS.' },
 ]
+
+const ENV_FILE = /(^|\/)\.env(\.[\w-]+)*$/
+const ENV_TEMPLATE = /\.(example|sample|template|dist|defaults|schema|test)$/
+const SECRET_NAME = /SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE_KEY|API_?KEY|ACCESS_KEY|CREDENTIAL/i
+const PLACEHOLDER = /change[_-]?me|placeholder|example|dummy|your[_-]|xxx|^<|\$\{/i
+// Settings that merely mention a credential: lifetimes, locations, switches.
+const SETTING_NAME = /_(TTL|EXPIR\w*|LIFETIME|LENGTH|TIMEOUT|URL|URI|ENDPOINT|PATH|FILE|DIR|NAME|ID|ENABLED|ALGORITHM|HEADER|PREFIX)$/i
+const SETTING_VALUE = /^(\d+(\.\d+)?(ms|s|m|h|d|w|y)?|true|false|yes|no|on|off|null|none|\w+:\/\/(?![^/\s]*:[^@\s]*@)\S*|(\.{1,2}|\/(etc|var|run|home|opt|usr|srv|tmp|mnt|secrets?))\/\S*)$/i
+// A URL carrying a password for a host other than the developer's own machine.
+const URL_WITH_PASSWORD = /:\/\/[^:/\s]+:[^@\s]+@(?!localhost|127\.0\.0\.1|db[:/]|postgres[:/])/
+
+/** A real `.env` file in the diff puts its secrets into git history. Values are never echoed back. */
+function detectCommittedSecrets({ file, added }, add) {
+  if (!ENV_FILE.test(file.path) || ENV_TEMPLATE.test(file.path)) return
+  const leaked = added.flatMap((line) => {
+    const [, name, raw] = line.text.match(/^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*)$/) ?? []
+    const value = raw?.trim().replace(/^(['"])(.*)\1$/, '$2')
+    const named = SECRET_NAME.test(name) && !SETTING_NAME.test(name) && !SETTING_VALUE.test(value ?? '')
+    const secret = value && value.length >= 6 && !PLACEHOLDER.test(value) && (named || URL_WITH_PASSWORD.test(value))
+    return secret ? [{ name, line: line.no }] : []
+  })
+  if (!leaked.length) return
+  add({
+    rule: 'secret-file-committed', severity: 'critical', category: 'security',
+    title: `Secrets committed in ${code(basename(file.path))}`,
+    detail: `${list(leaked.map((l) => l.name))} would stay in git history. Rotate ${leaked.length === 1 ? 'it' : 'them'}, remove the file and add it to ${code('.gitignore')}.`,
+    file: file.path, line: leaked[0].line, before: null, after: leaked.map((l) => `${l.name}=••••••`).join('\n'), subject: { type: 'file', file: file.path },
+  })
+}
 
 function detectSecurityPatterns({ file, added, removed, isTest }, add) {
   if (isTest || !['js', 'python', 'config', 'json', 'sql'].includes(file.language)) return
@@ -713,7 +847,9 @@ function detectSecurityPatterns({ file, added, removed, isTest }, add) {
     for (const rule of PATTERNS) {
       if (seen.has(rule.rule) || !rule.pattern.test(line.text) || rule.exclude?.test(line.text)) continue
       seen.add(rule.rule)
-      add({ rule: rule.rule, severity: rule.severity, category: 'security', title: rule.title, detail: rule.detail, file: file.path, line: line.no, before: null, after: line.text.trim(), subject: { type: 'file', file: file.path } })
+      // Do not repeat a credential in the report.
+      const shown = rule.rule === 'hardcoded-secret' ? line.text.trim().replace(/([:=]\s*)(['"])[^'"\s]{8,}\2/g, '$1$2••••••$2') : line.text.trim()
+      add({ rule: rule.rule, severity: rule.severity, category: 'security', title: rule.title, detail: rule.detail, file: file.path, line: line.no, before: null, after: shown, subject: { type: 'file', file: file.path } })
     }
   }
   if (removed.some((l) => /jwt\s*\.\s*verify\s*\(/.test(l.text)) && added.some((l) => /jwt\s*\.\s*decode\s*\(/.test(l.text)) && !added.some((l) => /jwt\s*\.\s*verify\s*\(/.test(l.text))) {
@@ -761,6 +897,7 @@ export function detectFindings(analyses, sources) {
     detectAuthTransport(analysis, add, { analyses, sources })
     detectExpiry(analysis, add)
     detectDependencies(analysis, add)
+    detectCommittedSecrets(analysis, add)
     detectSecurityPatterns(analysis, add)
   }
   detectEnvironment(analyses, sources, add)

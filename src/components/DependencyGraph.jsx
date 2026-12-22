@@ -91,6 +91,7 @@ export default function DependencyGraph({ graph, selectedId, onSelect, inspector
   const [hover, setHover] = useState(null)
   const drag = useRef(null)
   const moved = useRef(false)
+  const legend = useRef(null)
 
   useLayoutEffect(() => {
     const element = container.current
@@ -103,8 +104,10 @@ export default function DependencyGraph({ graph, selectedId, onSelect, inspector
     if (!size.width || !size.height) return
     const { bounds } = layout
     const pad = 20
-    const k = Math.max(MIN_ZOOM, Math.min(1.15, (size.width - pad * 2) / bounds.w, (size.height - pad * 2) / bounds.h))
-    setView({ k, x: size.width / 2 - (bounds.x + bounds.w / 2) * k, y: size.height / 2 - (bounds.y + bounds.h / 2) * k })
+    // The legend floats over the bottom of the canvas, so fit the graph above it.
+    const height = size.height - pad - (legend.current.offsetHeight + 14)
+    const k = Math.max(MIN_ZOOM, Math.min(1.15, (size.width - pad * 2) / bounds.w, height / bounds.h))
+    setView({ k, x: size.width / 2 - (bounds.x + bounds.w / 2) * k, y: pad + height / 2 - (bounds.y + bounds.h / 2) * k })
   }, [layout, size.width, size.height])
 
   useLayoutEffect(() => fit(), [fit])
@@ -129,19 +132,20 @@ export default function DependencyGraph({ graph, selectedId, onSelect, inspector
     return () => element.removeEventListener('wheel', onWheel)
   }, [zoomAt])
 
-  // Keep the selected node clear of the inspector drawer.
+  // Keep the selected node clear of the inspector drawer and the legend.
   useEffect(() => {
     if (!selectedId || !size.width) return
     const node = layout.nodes.find((n) => n.id === selectedId)
     if (!node) return
     const drawer = size.width >= 560 ? 308 : 0
+    const floor = size.height - legend.current.offsetHeight - 8
     setView((v) => {
       const screenX = node.x * v.k + v.x
       const screenY = node.y * v.k + v.y
       const marginX = (node.w / 2) * v.k + 12
       const marginY = (node.h / 2) * v.k + 12
       const x = v.x + (screenX > size.width - drawer - marginX ? size.width - drawer - marginX - screenX : screenX < marginX ? marginX - screenX : 0)
-      const y = v.y + (screenY > size.height - marginY ? size.height - marginY - screenY : screenY < marginY ? marginY - screenY : 0)
+      const y = v.y + (screenY > floor - marginY ? floor - marginY - screenY : screenY < marginY ? marginY - screenY : 0)
       return x === v.x && y === v.y ? v : { ...v, x, y }
     })
   }, [selectedId, layout, size.width, size.height])
@@ -231,7 +235,7 @@ export default function DependencyGraph({ graph, selectedId, onSelect, inspector
         </g>
       </svg>
 
-      <div data-overlay className="pointer-events-none absolute bottom-2 left-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-line bg-canvas/85 px-2.5 py-1.5 text-[10px] text-zinc-500 backdrop-blur">
+      <div ref={legend} data-overlay className="pointer-events-none absolute bottom-2 left-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-line bg-canvas/85 px-2.5 py-1.5 text-[10px] text-zinc-500 backdrop-blur">
         <span className="flex items-center gap-1.5">
           <span className="size-2 rounded-full bg-rose-500 ring-2 ring-rose-500/30" /> riskiest change
         </span>

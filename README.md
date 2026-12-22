@@ -6,7 +6,7 @@ It runs entirely in the browser. There is no server and no model call, so your c
 
 ## What you get
 
-- **Findings:** removed or changed endpoints, request and response fields, exports and signatures; lost auth or ownership checks; destructive or unsafe migrations; renamed env vars; major dependency upgrades; common security mistakes.
+- **Findings:** removed or changed endpoints, request and response fields, exports, class methods, signatures and React props; lost auth or ownership checks; destructive or unsafe migrations and removed enum values; renamed env vars; major dependency upgrades; committed secrets and common security mistakes.
 - **A 0–100 risk score** with every point itemised.
 - **An impact graph** of changed files, endpoints, tables and downstream consumers. Click a node to see why it breaks and how to fix it.
 - **A fix checklist** with code and SQL snippets.
@@ -48,6 +48,7 @@ Treat the report as a second reviewer, not as proof.
 
 - It reads the text of the diff with pattern-based heuristics. It does not type-check or build your project, so it can miss things and raise false alarms.
 - It only knows about consumers you include under **Repo context**.
+- Known gaps: changed return types, removed middleware other than auth (a rate limiter, say), and response fields in Python handlers are not reported. A score of 0 means no rule matched, not that the change is safe.
 - Generated tests guess at project conventions (for example, where the database client and the app are exported). Expect to adjust imports, selectors and fixtures.
 - Suggested snippets are starting points. Read them before applying them, especially SQL.
 

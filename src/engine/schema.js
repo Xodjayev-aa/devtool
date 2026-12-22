@@ -205,6 +205,37 @@ export function prismaOperations(oldModels, newModels) {
   return operations
 }
 
+/** `enum Name { A B }` blocks as name → (value → line number). */
+export function prismaEnums(segments) {
+  const enums = new Map()
+  const add = (name) => enums.get(name) ?? enums.set(name, new Map()).get(name)
+  for (const segment of segments) {
+    let current = segment.header?.match(/^\s*enum\s+(\w+)\s*\{/)?.[1] ?? null
+    for (const line of segment.lines) {
+      const text = line.text.replace(/\/\/.*$/, '').trim()
+      const open = text.match(/^enum\s+(\w+)\s*\{/)
+      if (open) {
+        current = open[1]
+        add(current)
+        continue
+      }
+      if (/^\}/.test(text) || /^(model|datasource|generator|type|view)\s+\w+/.test(text)) current = null
+      const value = current && text.match(/^([A-Za-z_]\w*)(?:\s+@map\(.*\))?$/)?.[1]
+      if (value) add(current).set(value, line.no)
+    }
+  }
+  return enums
+}
+
+/** Values that disappear from an enum that still exists. */
+export function removedEnumValues(oldEnums, newEnums) {
+  return [...oldEnums].flatMap(([enumName, values]) => {
+    const next = newEnums.get(enumName)
+    if (!next) return []
+    return [...values].filter(([value]) => !next.has(value)).map(([value, line]) => ({ enumName, value, line }))
+  })
+}
+
 const OP_FAMILY = {
   'rename-column': 'remove', 'drop-column': 'remove', 'type-change': 'type', 'add-required': 'required',
   'set-not-null': 'required', 'drop-table': 'table', 'rename-table': 'table', 'create-table': 'create', 'add-constraint': 'constraint',

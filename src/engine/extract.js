@@ -1,5 +1,5 @@
 import {
-  columnKey, findClosing, lineAt, lineStarts, maskComments, objectEntries, routeKey, skipString, splitTopLevel,
+  columnKey, findClosing, lineAt, lineStarts, maskComments, objectEntries, routeKey, inLineString, skipString, splitTopLevel,
 } from './lex.js'
 
 // ---------------------------------------------------------------------------
@@ -81,7 +81,7 @@ function findDefaultEquals(source) {
     const c = source[i]
     if ('([{<'.includes(c)) depth++
     else if (')]}'.includes(c) || (c === '>' && source[i - 1] !== '=')) depth--
-    else if (c === '=' && depth <= 0 && source[i + 1] !== '>' && source[i + 1] !== '=' && !'<>!='.includes(source[i - 1] ?? '')) return i
+    else if (c === '=' && depth <= 0 && source[i + 1] !== '>' && source[i + 1] !== '=' && !'<>!='.includes(source[i - 1] || ' ')) return i
   }
   return -1
 }
@@ -120,10 +120,27 @@ export const requiredParams = (params) => params.filter((p) => !p.optional && !p
 export const formatParams = (params) =>
   params.map((p) => `${p.rest ? '...' : ''}${p.name}${p.optional ? '?' : ''}${p.type ? `: ${p.type}` : ''}${p.hasDefault ? ' = …' : ''}`).join(', ')
 
+/**
+ * Classes and exported object literals. A method belongs to the innermost one whose body holds it.
+ * Bodies end at the closing brace with the same indentation, because hunks omit lines and break brace counting.
+ */
+function findOwners(code) {
+  const declaration = /^([ \t]*)(export\s+(?:default\s+)?)?(?:abstract\s+)?(?:class\s+([\w$]+)|(?:const|let|var)\s+([\w$]+)\s*(?::[^=\n]+)?=\s*\{[ \t]*$)/gm
+  return [...code.matchAll(declaration)].flatMap((m) => {
+    const [whole, indent, exported, className, objectName] = m
+    if ((objectName && !exported) || inLineString(code, m.index + indent.length)) return []
+    const from = m.index + whole.length
+    const close = code.slice(from).search(new RegExp(`^${indent}\\}`, 'm'))
+    return [{ name: className ?? objectName, named: !!exported && !/default/.test(exported), from, to: close === -1 ? code.length : from + close }]
+  })
+}
+
 function extractFunctions(ctx, out) {
   const { code } = ctx
-  const add = (name, params, from, to, extra) =>
-    out.functions.push(record(ctx, from, { name, params: parseParams(params), changed: ctx.changedBetween(from, to), ...extra }))
+  const owners = findOwners(code)
+  const add = (name, params, from, to, extra) => {
+    if (!inLineString(code, from)) out.functions.push(record(ctx, from, { name, params: parseParams(params), changed: ctx.changedBetween(from, to), ...extra }))
+  }
   const fromParen = (open) => {
     const close = findClosing(code, open)
     const end = close === -1 ? ctx.lineEnd(open) : close
@@ -154,13 +171,21 @@ function extractFunctions(ctx, out) {
     if (KEYWORDS.has(name)) continue
     const { close, end, params } = fromParen(m.index + m[0].length - 1)
     if (close === -1 || !/^\s*(?::\s*[^{;=\n]+)?\{/.test(code.slice(close + 1, close + 200))) continue
-    add(name, params, m.index + m[0].indexOf(name), end, { async: /\basync\b/.test(m[1]), exported: false, method: true })
+    const at = m.index + m[0].indexOf(name)
+    const owner = owners.filter((o) => o.from <= at && at < o.to).pop()
+    add(name, params, at, end, {
+      async: /\basync\b/.test(m[1]), exported: false, method: true,
+      owner: owner?.name ?? null, namedOwner: !!owner?.named,
+      hidden: /\b(private|protected)\b/.test(m[1]) || name.startsWith('_'),
+    })
   }
 }
 
 function extractExports(ctx, out) {
   const { code } = ctx
-  const add = (m, name, kind) => out.exports.push(record(ctx, m.index, { name, kind }))
+  const add = (m, name, kind) => {
+    if (!inLineString(code, m.index)) out.exports.push(record(ctx, m.index, { name, kind }))
+  }
   for (const m of code.matchAll(/(?<![\w$.])export\s+(?:declare\s+)?(default\s+)?(?:abstract\s+)?(?:async\s+)?(function\*?|class|const|let|var|enum|type|interface)\s+([A-Za-z_$][\w$]*)/g)) {
     add(m, m[1] ? 'default' : m[3], m[2].replace('*', ''))
   }
@@ -181,6 +206,7 @@ function extractTypes(ctx, out) {
   const { code } = ctx
   const declaration = /(?<![\w$.])(export\s+)?(?:declare\s+)?(?:interface\s+([\w$]+)(?:\s*<[^{]*?>)?(?:\s+extends\s+[^{]+?)?\s*|type\s+([\w$]+)(?:\s*<[^=]*?>)?\s*=\s*|(?:const|let)\s+([\w$]+)\s*=\s*z\s*\.\s*object\(\s*)\{/g
   for (const m of code.matchAll(declaration)) {
+    if (inLineString(code, m.index)) continue
     const name = m[2] ?? m[3] ?? m[4]
     const schema = !!m[4]
     const open = m.index + m[0].length - 1
@@ -295,29 +321,76 @@ const routeAt = (routes, offset) => {
   return current?.key ?? null
 }
 
+/** Keys of the object literal at `at`; `opaque` when the body is not a complete literal. */
+function responseShape(code, at, fallbackEnd) {
+  const close = code[at] === '{' ? findClosing(code, at) : -1
+  if (close === -1) return { keys: [], nested: [], spread: false, opaque: true, end: fallbackEnd }
+  const inner = code.slice(at + 1, close)
+  const entries = objectEntries(inner)
+  return {
+    keys: entries.filter((e) => e.key).map((e) => e.key),
+    nested: [...new Set([...inner.matchAll(/([\w$]+)\s*:/g)].map((x) => x[1]))],
+    spread: entries.some((e) => e.spread !== undefined),
+    opaque: false,
+    end: close,
+  }
+}
+
+/** For `const payload = {…}; res.json(payload)`, the offset of that literal. */
+function builtObject(code, at, routes, callAt) {
+  const variable = code.slice(at).match(/^([A-Za-z_$][\w$]*)\s*\)/)?.[1]
+  if (!variable) return null
+  const from = routes.filter((r) => r.offset <= callAt).at(-1)?.offset ?? 0
+  const scope = code.slice(from, callAt)
+  const name = variable.replace(/\$/g, '\\$')
+  const literal = [...scope.matchAll(new RegExp(`(?:const|let|var)\\s+${name}(?![\\w$])\\s*(?::[^=\\n]+)?=\\s*\\{`, 'g'))].at(-1)
+  // Keys added afterwards are unknown here, so such a payload stays opaque.
+  if (!literal || new RegExp(`(?<![\\w$.])${name}\\s*(?:\\.\\s*[\\w$]+|\\[[^\\]]*\\])\\s*=(?!=)|Object\\.assign\\(\\s*${name}(?![\\w$])`).test(scope)) return null
+  return from + literal.index + literal[0].length - 1
+}
+
+// A handler that takes no response object, such as `async (request, reply) =>`.
+const RETURNING_HANDLER = /(?:async\s+)?(?:function\b[^(]*)?\(\s*(?:(?:request|req)(?:\s*:\s*[^,()]+)?(?:\s*,\s*reply(?:\s*:\s*[^,()]+)?)?)?\s*\)(?:\s*:\s*[^={]+?)?\s*(?:=>\s*)?([({])/
+
+/** Fastify handlers answer by returning an object; Express and Hono ignore a plain return value. */
+function extractReturnedResponses(ctx, out, routes) {
+  const { code } = ctx
+  for (const route of routes) {
+    if (!route.receiver) continue
+    const open = code.indexOf('(', route.offset)
+    const close = findClosing(code, open)
+    const handler = code.slice(open + 1, close === -1 ? open + 4000 : close).match(RETURNING_HANDLER)
+    if (!handler) continue
+    const start = open + 1 + handler.index + handler[0].length - 1
+    const objects = []
+    if (handler[1] === '(') {
+      objects.push(start + 1 + code.slice(start + 1).match(/^\s*/)[0].length)
+    } else {
+      const end = findClosing(code, start)
+      let body = code.slice(start + 1, end === -1 ? code.length : end)
+      // A return inside a nested function belongs to that function.
+      for (const nested of body.matchAll(/(?:=>|\bfunction\b[^{]*)\s*\{/g)) {
+        const at = nested.index + nested[0].length - 1
+        const stop = findClosing(body, at)
+        if (stop !== -1) body = body.slice(0, at + 1) + ' '.repeat(stop - at - 1) + body.slice(stop)
+      }
+      for (const m of body.matchAll(/(?<![\w$.])return\s*\{/g)) objects.push(start + 1 + m.index + m[0].length - 1)
+    }
+    for (const at of objects) {
+      const { keys, nested, spread, opaque } = responseShape(code, at, at)
+      if (!opaque) out.responses.push(record(ctx, at, { route: route.key, keys, nested, spread, opaque, status: null, success: !keys.includes('error') }))
+    }
+  }
+}
+
 function extractResponses(ctx, out, routes) {
   const { code } = ctx
   const call = /(?<![\w$.])(?:(?:res|reply|response)\s*(?:\.\s*(?:status|code)\(\s*(\d{3})\s*\))?\s*\.\s*(?:json|send)|(?:NextResponse|Response)\s*\.\s*json|c\s*\.\s*json)\s*\(/g
   for (const m of code.matchAll(call)) {
     const open = m.index + m[0].length - 1
     const argStart = open + 1 + code.slice(open + 1).match(/^\s*/)[0].length
-    let keys = []
-    let nested = []
-    let spread = false
-    let opaque = true
-    let end = ctx.lineEnd(open)
-    if (code[argStart] === '{') {
-      const close = findClosing(code, argStart)
-      if (close !== -1) {
-        opaque = false
-        end = close
-        const inner = code.slice(argStart + 1, close)
-        const entries = objectEntries(inner)
-        keys = entries.filter((e) => e.key).map((e) => e.key)
-        spread = entries.some((e) => e.spread !== undefined)
-        nested = [...new Set([...inner.matchAll(/([\w$]+)\s*:/g)].map((x) => x[1]))]
-      }
-    }
+    const built = builtObject(code, argStart, routes, m.index)
+    const { keys, nested, spread, opaque, end } = responseShape(code, built ?? argStart, ctx.lineEnd(open))
     const status = Number(m[1] ?? code.slice(end, end + 80).match(/^\}\s*,\s*\{[^}]*status\s*:\s*(\d{3})/)?.[1] ?? 0) || null
     const success = status ? status < 300 : !keys.includes('error')
     out.responses.push(record(ctx, m.index, { route: routeAt(routes, m.index), keys, nested, spread, opaque, status, success }))
@@ -527,6 +600,25 @@ export const emptySymbols = () => ({
   auth: [], mounts: [], constants: [], expiries: [],
 })
 
+/** Top-level functions and classes are importable; indented defs belong to the class above them. */
+function extractPythonSymbols(ctx, out) {
+  const classes = [...ctx.code.matchAll(/^class\s+(\w+)/gm)]
+  for (const m of classes) {
+    if (!m[1].startsWith('_')) out.exports.push(record(ctx, m.index, { name: m[1], kind: 'class' }))
+  }
+  for (const m of ctx.code.matchAll(/^([ \t]*)(async[ \t]+)?def\s+(\w+)\s*\(([^)]*)\)/gm)) {
+    const [, indent, isAsync, name, params] = m
+    const owner = indent ? classes.filter((c) => c.index < m.index).pop()?.[1] ?? null : null
+    if (indent && !owner) continue
+    const hidden = name.startsWith('_')
+    out.functions.push(record(ctx, m.index, {
+      name, params: parseParams(params), async: !!isAsync, exported: !indent && !hidden,
+      ...(indent ? { method: true, owner, hidden } : {}),
+    }))
+    if (!indent && !hidden) out.exports.push(record(ctx, m.index, { name, kind: 'function' }))
+  }
+}
+
 /** Extract every symbol from one segment into `out`. */
 export function extractSegment(segment, path, lang, out = emptySymbols()) {
   const ctx = prepare(segment, lang)
@@ -541,13 +633,11 @@ export function extractSegment(segment, path, lang, out = emptySymbols()) {
       extractExports(ctx, out)
       extractTypes(ctx, out)
       extractResponses(ctx, out, routes)
+      extractReturnedResponses(ctx, out, routes)
       extractRequests(ctx, out, routes)
       extractAuth(ctx, out)
     } else {
-      for (const m of ctx.code.matchAll(/^(async\s+)?def\s+(\w+)\s*\(([^)]*)\)/gm)) {
-        out.functions.push(record(ctx, m.index, { name: m[2], params: parseParams(m[3]), async: !!m[1], exported: !m[2].startsWith('_') }))
-        if (!m[2].startsWith('_')) out.exports.push(record(ctx, m.index, { name: m[2], kind: 'function' }))
-      }
+      extractPythonSymbols(ctx, out)
     }
     out.routes.push(...routes)
     extractEnv(ctx, out)
@@ -558,14 +648,19 @@ export function extractSegment(segment, path, lang, out = emptySymbols()) {
   return out
 }
 
-/** Call sites of `name(...)` in a list of { text, no } lines, with their argument lists. */
-export function findCallSites(lines, name) {
+/**
+ * Call sites of `name(...)` in a list of { text, no } lines, with their argument lists.
+ * Pass `receivers` to find method calls instead: `receiver.name(...)` for one of those names.
+ */
+export function findCallSites(lines, name, { receivers } = {}) {
   const code = maskComments(lines.map((line) => line.text).join('\n'), 'js')
   const starts = lineStarts(code)
   const calls = []
-  for (const m of code.matchAll(new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}\\s*\\(`, 'g'))) {
+  const prefix = receivers ? '(?<![\\w$.])((?:[\\w$]+\\s*\\??\\.\\s*)+)' : '(?<![\\w$.])'
+  for (const m of code.matchAll(new RegExp(`${prefix}${name.replace(/\$/g, '\\$')}\\s*\\(`, 'g'))) {
     const before = code.slice(Math.max(0, m.index - 12), m.index)
     if (/\bfunction\s*\*?\s*$/.test(before)) continue
+    if (receivers && !receivers.has(m[1].match(/([\w$]+)\s*\??\.\s*$/)[1])) continue
     const open = m.index + m[0].length - 1
     const close = findClosing(code, open)
     if (close === -1) continue

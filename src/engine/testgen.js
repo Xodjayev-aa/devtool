@@ -329,8 +329,24 @@ function vitestSuite({ analyses, findings, consumers, context, routes }) {
     return sample(param.name)
   }
   for (const f of findings.filter((x) => x.subject.type === 'symbol' && sources.some((a) => a.file.path === x.subject.file))) {
-    const { name, oldParams } = f.meta
-    if (f.rule === 'export-renamed' || f.rule === 'export-removed') {
+    const { name, oldParams, member, owner, namedOwner } = f.meta
+    if (member) {
+      // Methods are reached through the class, so only a named class export can be checked.
+      const source = sources.find((a) => a.file.path === f.subject.file)
+      const isClass = namedOwner !== false && source.next.exports.concat(source.old.exports).some((e) => e.name === owner && e.kind === 'class')
+      if (!isClass) continue
+      if (f.rule === 'method-removed') {
+        const alias = load(f.subject.file)
+        addCase(modules, `still has \`${owner}.${name}\` for existing callers`, [`expect(${alias}.${owner}.prototype).toHaveProperty(${q(name)})`])
+      } else if (f.rule === 'signature-required-param' && oldParams) {
+        const alias = load(f.subject.file)
+        const args = oldParams.filter((p) => !p.optional && !p.hasDefault).map(argument).join(', ')
+        addCase(modules, `\`${owner}.${name}\` still accepts its previous arguments`, [
+          '// Type-level guard: fails under `tsc --noEmit` or `vitest --typecheck`',
+          `expectTypeOf(${alias}.${owner}.prototype.${name}).toBeCallableWith(${args})`,
+        ])
+      }
+    } else if (f.rule === 'export-renamed' || f.rule === 'export-removed') {
       const alias = load(f.subject.file)
       addCase(modules, `still exports \`${name}\` for existing importers`, [`expect((${alias} as Record<string, unknown>).${name}).toBeTypeOf('function')`])
     } else if (f.rule === 'signature-required-param' && oldParams) {
@@ -597,7 +613,8 @@ function playwrightSuite({ analyses, consumers, context, routes, findings }) {
     } else if (route && !/\.(tsx|jsx)$/.test(file.path) && file.language === 'js') {
       const reads = [...call.reads].filter((r) => findings.some((f) => f.rule === 'response-field-removed' && f.subject.key === route.key && f.meta.field === r))
       if (!reads.length && !route.removed) continue
-      const data = call.bodyKeys?.length ? `, { data: ${body(call.bodyKeys)} }` : ''
+      const credential = (field) => (/password/i.test(field) ? 'E2E.password' : /mail/i.test(field) ? 'E2E.email' : sample(field))
+      const data = call.bodyKeys?.length ? `, { data: ${objectLiteral(call.bodyKeys.map((field) => `${field}: ${credential(field)}`))} }` : ''
       const url = concretePath(call.path.replace(/\$\{[^}]*\}/g, `${singular(route.path.split('/').filter(Boolean).at(-2) ?? 'record')}_1`))
       const lines = [
         `const res = await request.${call.method === 'ANY' ? 'get' : call.method.toLowerCase()}(${q(url)}${data})`,

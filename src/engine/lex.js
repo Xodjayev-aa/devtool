@@ -6,6 +6,18 @@ const QUOTES = '"\'`'
 const REGEX_PREFIX = new Set(['', '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', '}', ';', '+', '-', '*', '%', '~', '^', '>'])
 const REGEX_KEYWORDS = /\b(return|typeof|case|in|of|delete|void|throw|new|yield|await)\s*$/
 
+/** True when `offset` sits inside a string that opens and closes on its own line: quoted code, not a declaration. */
+export function inLineString(code, offset) {
+  for (let i = code.lastIndexOf('\n', offset) + 1; i < offset; i++) {
+    if (!`'"\``.includes(code[i])) continue
+    const end = skipString(code, i)
+    // A string running past the line may be a hunk that starts inside a template literal, so do not trust it.
+    if (end > offset) return !code.slice(i, end).includes('\n')
+    if (end > i + 1) i = end - 1
+  }
+  return false
+}
+
 export function skipString(code, start) {
   const quote = code[start]
   for (let i = start + 1; i < code.length; i++) {

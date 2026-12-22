@@ -69,12 +69,36 @@ function responseReads(code, start, end, isFetch) {
       if (new RegExp(`\\{\\s*data\\s*\\}\\s*=\\s*${escapeRegex(response)}(?![\\w$.])`).test(rest)) payloads.add('data')
     }
   }
-  for (const payload of payloads) {
-    const expression = payload.split('.').map(escapeRegex).join('\\s*\\??\\.\\s*')
-    for (const read of rest.matchAll(new RegExp(`(?<![\\w$.])${expression}\\s*(?:\\?\\.|\\.)\\s*([\\w$]+)(?![\\w$])(?!\\s*\\()`, 'g'))) reads.add(read[1])
-    for (const destructured of rest.matchAll(new RegExp(`(?:const|let|var)\\s*(\\{[^}]*\\})\\s*=\\s*${expression}(?![\\w$.])`, 'g'))) addPattern(destructured[1])
+  const expressionOf = (payload) => payload.split('.').map(escapeRegex).join('\\s*\\??\\.\\s*')
+  const addReads = (source, payload) => {
+    const expression = expressionOf(payload)
+    for (const read of source.matchAll(new RegExp(`(?<![\\w$.])${expression}\\s*(?:\\?\\.|\\.)\\s*([\\w$]+)(?![\\w$])(?!\\s*\\()`, 'g'))) reads.add(read[1])
+    for (const destructured of source.matchAll(new RegExp(`(?:const|let|var)\\s*(\\{[^}]*\\})\\s*=\\s*${expression}(?![\\w$.])`, 'g'))) addPattern(destructured[1])
   }
+  for (const payload of payloads) addReads(rest, payload)
+  for (const variable of stateVariables(code, start, rest, payloads, responses)) addReads(code, variable)
   return reads
+}
+
+/**
+ * React: a payload stored in state or returned by useQuery is read through that variable,
+ * anywhere in the component rather than only in the block that fetched it.
+ */
+function stateVariables(code, start, rest, payloads, responses) {
+  const variables = new Set()
+  const setters = new Map([...code.matchAll(/\[\s*([\w$]+)\s*,\s*([\w$]+)\s*\]\s*=\s*(?:React\s*\.\s*)?useState\b/g)].map((m) => [m[2], m[1]]))
+  const store = (setter) => setters.has(setter) && variables.add(setters.get(setter))
+  if (setters.size) {
+    store(rest.match(/^[^;]*?\.json\(\)\s*\)\s*\.then\(\s*([\w$]+)\s*\)/)?.[1])
+    const stored = [
+      ...[...payloads].map((p) => p.split('.').map(escapeRegex).join('\\s*\\??\\.\\s*')),
+      ...[...responses].map((r) => `await\\s+${escapeRegex(r)}\\s*\\.\\s*json\\(\\)`),
+    ]
+    for (const value of stored) for (const m of rest.matchAll(new RegExp(`(?<![\\w$.])([\\w$]+)\\(\\s*${value}\\s*\\)`, 'g'))) store(m[1])
+  }
+  const query = code.slice(0, start).match(/(?:const|let)\s*\{\s*data(?:\s*:\s*([\w$]+))?[^}]*\}\s*=\s*useQuery\b(?![\s\S]*\b(?:const|let)\s*\{)[\s\S]*$/)
+  if (query) variables.add(query[1] ?? 'data')
+  return variables
 }
 
 function bodyKeys(method, fnName, args) {
@@ -164,14 +188,24 @@ export function routeIndex(analyses) {
 
 function matchScore(call, route) {
   if (route.method !== 'ALL' && call.method !== 'ANY' && route.method !== call.method) return 0
-  const client = call.norm.split('/').filter(Boolean)
+  let client = call.norm.split('/').filter(Boolean)
   let server = normalizeRoutePath(route.path).split('/').filter(Boolean)
   // Clients configured with a baseURL often omit "/api" or "/api/v1".
   if (server.length > client.length && server[0] === 'api' && server.slice(1, server.length - client.length).every((s) => /^v\d+$/.test(s))) {
     server = server.slice(server.length - client.length)
   }
+  // A router mounted with `app.use('/api', router)` declares its paths without that prefix.
+  let mounted = false
+  if (client.length > server.length && /^(router|routes?)$|(Router|Routes)$/.test(route.receiver ?? '')) {
+    const prefix = client.slice(0, client.length - server.length)
+    if (prefix.every((s) => s === 'api' || /^v\d+$/.test(s))) {
+      client = client.slice(prefix.length)
+      mounted = true
+    }
+  }
   if (client.length !== server.length) return 0
-  let score = 1
+  // An exact declaration wins over one that needs the assumed prefix.
+  let score = mounted ? 0.5 : 1
   for (let i = 0; i < client.length; i++) {
     if (client[i] === server[i]) score += 2
     else if (server[i] === ':param') score += 1
@@ -216,6 +250,58 @@ export function serviceOf(path, language) {
 
 const code_ = (value) => `\`${value}\``
 
+const SIGNATURE_RULES = ['signature-required-param', 'signature-reordered', 'signature-param-removed']
+
+const breaksCall = (finding, call) =>
+  finding.rule === 'signature-required-param' ? call.args.length < finding.meta.required
+    : finding.rule === 'signature-reordered' ? call.args.length > 1
+      : call.args.length > finding.meta.newParams.length
+
+/** Names that refer to an instance of `owner` here: imports, typed variables and `new` results. */
+function instancesOf(content, owner, imported) {
+  const names = new Set(imported)
+  for (const m of content.matchAll(new RegExp(`([\\w$]+)\\s*\\??\\s*(?::\\s*${owner}(?![\\w$])|=\\s*(?:new\\s+)?${owner}\\s*\\()`, 'g'))) names.add(m[1])
+  return names
+}
+
+function methodReason(consumer, finding, calls, via, add) {
+  const label = `${finding.meta.owner}.${finding.subject.name}`
+  const shown = (call) => code_(`.${finding.subject.name}(${call.args.join(', ')})`)
+  if (finding.rule === 'method-removed') {
+    const what = finding.meta.replacement ? `was renamed to ${code_(finding.meta.replacement)}` : 'no longer exists'
+    add(finding, { broken: true, severity: 'critical', line: calls[0].line, text: `Calls ${shown(calls[0])}, but ${code_(label)} ${what}.`, via })
+    return
+  }
+  if (SIGNATURE_RULES.includes(finding.rule)) {
+    const bad = calls.find((call) => breaksCall(finding, call))
+    add(finding, bad
+      ? { broken: true, severity: 'critical', line: bad.line, text: `Calls ${shown(bad)} with ${bad.args.length} argument${bad.args.length === 1 ? '' : 's'}. ${finding.title}.`, via }
+      : { broken: false, severity: 'medium', line: calls[0].line, text: `Calls ${code_(label)}, whose signature changed. Verify every call.`, via })
+    return
+  }
+  const unawaited = finding.rule === 'sync-to-async' && calls.find((call) => !call.awaited)
+  add(finding, unawaited
+    ? { broken: true, severity: 'high', line: unawaited.line, text: `Calls ${shown(unawaited)} without ${code_('await')}; it now returns a Promise.`, via }
+    : { broken: false, severity: 'low', line: calls[0].line, text: `Calls ${code_(label)}: ${finding.title}.`, via })
+}
+
+/** The first `<Name prop=…>` among `props`. Attribute values may hold one level of nested braces. */
+function findPassedProp(content, name, props) {
+  const attributes = '(?:[^<>{}]|\\{(?:[^{}]|\\{[^{}]*\\})*\\})*?'
+  const found = content.match(new RegExp(`<${escapeRegex(name)}(?![\\w$.])${attributes}\\s(${props.map(escapeRegex).join('|')})(?=[\\s=/>])`))
+  return found && { prop: found[1], line: content.slice(0, found.index + found[0].length).split('\n').length }
+}
+
+/** Code that still writes or compares an enum value the schema no longer has. */
+function enumReasons(consumer, findings, add) {
+  for (const f of findings.filter((x) => x.rule === 'schema-drop-enum-value')) {
+    const { enumName, value, fields } = f.meta
+    const pattern = new RegExp(`(?<![\\w$.])${enumName}\\.${value}(?![\\w$])|(?<![\\w$])(?:${fields.map(escapeRegex).join('|')})['"]?\\s*(?::|===?|!==?|=)\\s*['"]${value}['"]`)
+    const line = consumer.lines.find((l) => pattern.test(l.text))
+    if (line) add(f, { broken: true, severity: 'high', line: line.no, via: { type: 'file', key: f.file }, text: `Uses ${code_(value)}, which ${code_(enumName)} no longer allows.` })
+  }
+}
+
 function importReasons(consumer, analyses, findings, add) {
   for (const imp of consumer.symbols.imports) {
     for (const finding of findings) {
@@ -237,22 +323,30 @@ function importReasons(consumer, analyses, findings, add) {
         for (const f of symbolFindings) if (consumer.content.includes(`${imp.namespace}.${f.subject.name}`)) names.push({ name: f.subject.name, alias: f.subject.name })
       }
       let reported = false
+      for (const finding of symbolFindings.filter((f) => f.meta.member)) {
+        const receivers = instancesOf(consumer.content, finding.meta.owner, names.map((n) => n.alias))
+        const calls = findCallSites(consumer.lines, finding.subject.name, { receivers })
+        if (!calls.length) continue
+        reported = true
+        methodReason(consumer, finding, calls, { type: 'file', key: file.path }, add)
+      }
       for (const { name, alias } of names) {
-        for (const finding of symbolFindings.filter((f) => f.subject.name === name)) {
+        for (const finding of symbolFindings.filter((f) => f.subject.name === name && !f.meta.member)) {
           reported = true
           const via = { type: 'file', key: file.path }
           const line = imp.line
           if (finding.rule === 'export-removed' || finding.rule === 'export-renamed') {
             const what = finding.meta.replacement ? `was renamed to ${code_(finding.meta.replacement)}` : 'no longer exists'
             add(finding, { broken: true, severity: 'critical', line, text: `Imports ${code_(name)}, which ${what}. The build fails.`, via })
-          } else if (['signature-required-param', 'signature-reordered', 'signature-param-removed'].includes(finding.rule)) {
-            const calls = findCallSites(consumer.lines, alias)
-            const bad = calls.find((call) =>
-              finding.rule === 'signature-required-param' ? call.args.length < finding.meta.required
-                : finding.rule === 'signature-reordered' ? call.args.length > 1
-                  : call.args.length > finding.meta.newParams.length)
+          } else if (SIGNATURE_RULES.includes(finding.rule)) {
+            const bad = findCallSites(consumer.lines, alias).find((call) => breaksCall(finding, call))
             if (bad) add(finding, { broken: true, severity: 'critical', line: bad.line, text: `Calls ${code_(`${alias}(${bad.args.join(', ')})`)} with ${bad.args.length} argument${bad.args.length === 1 ? '' : 's'}. ${finding.title}.`, via })
             else add(finding, { broken: false, severity: 'medium', line, text: `Imports ${code_(name)}, whose signature changed. Verify every call.`, via })
+          } else if (finding.rule === 'component-props-removed') {
+            const use = findPassedProp(consumer.content, alias, finding.meta.props)
+            add(finding, use
+              ? { broken: true, severity: 'high', line: use.line, text: `Passes ${code_(use.prop)} to ${code_(`<${alias}>`)}, which no longer reads it.`, via }
+              : { broken: false, severity: 'low', line, text: `Renders ${code_(`<${alias}>`)}, whose props changed.`, via })
           } else if (finding.rule === 'sync-to-async') {
             const bad = findCallSites(consumer.lines, alias).find((call) => !call.awaited)
             add(finding, bad
@@ -411,6 +505,7 @@ export function resolveImpact({ context, findings, analyses, routes }) {
     const sendsBearer = /Authorization['"]?\s*[:=]\s*[`'"]\s*Bearer|Bearer\s+\$\{/.test(consumer.content)
 
     importReasons(consumer, analyses, findings, add)
+    enumReasons(consumer, findings, add)
     apiReasons(consumer, routes, findings, sendsBearer, add)
     transportReasons(consumer, routes, findings, sendsBearer, add)
     environmentReasons(consumer, findings, envNames, add)
