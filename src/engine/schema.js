@@ -166,7 +166,7 @@ export function prismaOperations(oldModels, newModels) {
     const after = newModels.get(name)
     const table = tableOf(name)
     if (!after) {
-      if (before.declared) operations.push({ kind: 'drop-table', table, model: name, line: before.line, statement: `model ${name} removed` })
+      if (before.declared) operations.push({ kind: 'drop-table', table, model: name, line: before.line, side: 'old', statement: `model ${name} removed` })
       continue
     }
     const removed = [...before.fields.values()].filter((f) => !after.fields.has(f.name) && !f.relation)
@@ -180,7 +180,7 @@ export function prismaOperations(oldModels, newModels) {
         const newColumn = target.column ?? target.name
         operations.push({ kind: 'rename-column', table, column: oldColumn, newName: newColumn, field: field.name, newField: target.name, model: name, codeOnly: columnKey(oldColumn) === columnKey(newColumn), line: target.line, statement: `${name}.${field.name} → ${name}.${target.name}` })
       } else {
-        operations.push({ kind: 'drop-column', table, column: field.column ?? field.name, field: field.name, model: name, line: field.line, statement: `${name}.${field.name} removed` })
+        operations.push({ kind: 'drop-column', table, column: field.column ?? field.name, field: field.name, model: name, line: field.line, side: 'old', statement: `${name}.${field.name} removed` })
       }
     }
     const renamedTargets = new Set(removed.map((f) => renames.get(f.name)).filter(Boolean))

@@ -1,21 +1,21 @@
 import { useMemo } from 'react'
-import { cx } from './ui.jsx'
+import { cx } from '../ui.jsx'
 
 const HIGHLIGHT_LIMIT = 4000
 
 function lineClass(line, mode, inHunk) {
   if (mode === 'context') {
-    return /^\s*(?:\/\/|#|--)\s*=+\s*(?:file|path)\s*:/i.test(line) ? 'bg-accent/8 text-indigo-300' : 'text-zinc-400'
+    return /^\s*(?:\/\/|#|--)\s*=+\s*(?:file|path)\s*:/i.test(line) ? 'bg-hover text-zinc-100' : 'text-zinc-400'
   }
-  if (line.startsWith('diff --git')) return 'bg-white/4 text-zinc-200 font-semibold'
-  if (line.startsWith('@@')) return 'bg-violet-500/8 text-violet-300/90'
+  if (line.startsWith('diff --git')) return 'bg-hover text-zinc-100 font-semibold'
+  if (line.startsWith('@@')) return 'text-zinc-500'
   if (!inHunk && /^(\+\+\+|---|index |new file|deleted file|rename |similarity )/.test(line)) return 'text-zinc-500'
-  if (line.startsWith('+')) return 'bg-emerald-500/9 text-emerald-200/90'
-  if (line.startsWith('-')) return 'bg-rose-500/10 text-rose-200/85'
+  if (line.startsWith('+')) return 'bg-emerald-500/10 text-emerald-200'
+  if (line.startsWith('-')) return 'bg-rose-500/10 text-rose-200'
   return 'text-zinc-400'
 }
 
-export default function CodeEditor({ value, onChange, mode, placeholder, ariaLabel, onDropFile }) {
+export default function CodeEditor({ value, onChange, mode, placeholder, ariaLabel }) {
   const lines = useMemo(() => value.split('\n'), [value])
   const rows = useMemo(() => {
     let inHunk = false
@@ -29,21 +29,12 @@ export default function CodeEditor({ value, onChange, mode, placeholder, ariaLab
   const gutter = `${Math.max(2, String(lines.length).length) + 2}ch`
 
   return (
-    <div
-      className="relative h-full min-h-0 overflow-auto bg-[#0a0b0c]"
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={(e) => {
-        const file = e.dataTransfer.files?.[0]
-        if (!file) return
-        e.preventDefault()
-        onDropFile?.(file)
-      }}
-    >
+    <div className="relative h-full min-h-0 overflow-auto">
       <div className="relative min-h-full w-max min-w-full">
         <pre aria-hidden="true" className="editor-text pointer-events-none py-2 select-none">
           {rows.map((row, i) => (
             <div key={i} className={cx('flex h-[18px]', row.className)}>
-              <span className="sticky left-0 shrink-0 bg-[#0a0b0c] pr-[1ch] text-right font-normal text-zinc-700" style={{ width: gutter }}>
+              <span className="sticky left-0 shrink-0 bg-canvas pr-[1ch] text-right font-normal text-zinc-600" style={{ width: gutter }}>
                 {i + 1}
               </span>
               <span className="pr-6 pl-2">{row.line || ' '}</span>

@@ -11,3 +11,18 @@ export const NODE_TYPES = {
   config: { label: 'Deploy config', icon: FileCog },
   package: { label: 'Dependency', icon: Package },
 }
+
+/** The graph node that best represents a finding. */
+export function nodeForFinding(finding, graph) {
+  const has = (id) => graph.nodes.some((n) => n.id === id)
+  const { type, key, name, table } = finding.subject
+  const candidates = [
+    type === 'route' && `route:${key}`,
+    type === 'env' && `env:${name}`,
+    type === 'package' && `pkg:${name}`,
+    type === 'table' && table && graph.nodes.find((n) => n.type === 'table' && n.reasons.some((r) => r.findingId === finding.id))?.id,
+    `file:${finding.file}`,
+    `consumer:${finding.file}`,
+  ]
+  return candidates.find((id) => id && has(id)) ?? null
+}

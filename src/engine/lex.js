@@ -273,20 +273,37 @@ export function relativePath(fromDir, toPath) {
   return joined.startsWith('.') ? joined : `./${joined}`
 }
 
+// Graph building asks about every pair of changed files, so each path is normalised only once.
+const memo = (compute, limit = 50_000) => {
+  const cache = new Map()
+  return (key) => {
+    let value = cache.get(key)
+    if (value === undefined) {
+      if (cache.size >= limit) cache.clear()
+      cache.set(key, (value = compute(key)))
+    }
+    return value
+  }
+}
+const moduleId = memo((path) => stripExt(path).replace(/\/index$/, ''))
+const moduleForms = memo((path) => [moduleId(path), moduleId(path).replace(/(^|\/)src\//, '$1')])
+const relativeId = memo((joined) => {
+  const [dir, specifier] = joined.split('\0')
+  return moduleId(joinPath(dir, specifier))
+})
+/** Path aliases and workspace packages: "@/lib/x", "~/x", "@acme/api/auth/token". */
+const aliasSuffix = memo((specifier) => {
+  const alias = specifier.replace(/^(@\/|~\/|#\/?)/, '').replace(/^@[\w.-]+\//, '')
+  if (alias === specifier && !specifier.includes('/')) return null
+  const segments = stripExt(alias).split('/').filter(Boolean)
+  return segments.length < 2 ? null : segments.join('/')
+})
+
 /** Does `specifier` imported from `importer` point at the file `target`? */
 export function importResolvesTo(specifier, importer, target) {
-  const normalizedTarget = stripExt(target).replace(/\/index$/, '')
-  if (specifier.startsWith('.')) {
-    return stripExt(joinPath(dirname(importer), specifier)).replace(/\/index$/, '') === normalizedTarget
-  }
-  // Path aliases and workspace packages: "@/lib/x", "~/x", "@acme/api/auth/token".
-  const alias = specifier.replace(/^(@\/|~\/|#\/?)/, '').replace(/^@[\w.-]+\//, '')
-  if (alias === specifier && !specifier.includes('/')) return false
-  const segments = stripExt(alias).split('/').filter(Boolean)
-  if (segments.length < 2) return false
-  const suffix = segments.join('/')
-  const candidates = [normalizedTarget, normalizedTarget.replace(/(^|\/)src\//, '$1')]
-  return candidates.some((candidate) => candidate === suffix || candidate.endsWith(`/${suffix}`))
+  if (specifier.startsWith('.')) return relativeId(`${dirname(importer)}\0${specifier}`) === moduleId(target)
+  const suffix = aliasSuffix(specifier)
+  return suffix !== null && moduleForms(target).some((candidate) => candidate === suffix || candidate.endsWith(`/${suffix}`))
 }
 
 export function normalizeRoutePath(path) {

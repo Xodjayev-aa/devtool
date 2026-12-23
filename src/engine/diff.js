@@ -114,7 +114,7 @@ export function parseDiff(input) {
       const lines = content.split('\n').map((line, i) => ({ type: '+', text: line, newNo: i + 1 }))
       return { path, oldPath: path, status: 'snippet', language, additions: lines.length, deletions: 0, hunks: [{ header: '', oldStart: 0, newStart: 1, lines }] }
     })
-    return { isDiff: false, files }
+    return { isDiff: false, files, skipped: [] }
   }
 
   const lines = text.split('\n')
@@ -153,7 +153,8 @@ export function parseDiff(input) {
       continue
     }
     if (!file) continue
-    if (line.startsWith('new file mode')) file.status = 'added'
+    if (line.startsWith('Binary files ') || line === 'GIT binary patch') file.binary = true
+    else if (line.startsWith('new file mode')) file.status = 'added'
     else if (line.startsWith('deleted file mode')) file.status = 'deleted'
     else if (line.startsWith('rename from ')) {
       file.status = 'renamed'
@@ -161,10 +162,14 @@ export function parseDiff(input) {
     } else if (line.startsWith('rename to ')) file.path = line.slice(10).trim()
   }
 
-  const parsed = files
-    .filter((f) => f.hunks.length || f.status !== 'modified')
-    .map(({ fromGitHeader: _, ...f }) => ({ ...f, language: languageOf(f.path) }))
-  return { isDiff: true, files: parsed }
+  const parsed = []
+  // Binary and mode-only changes have nothing to read; they are listed, not analyzed.
+  const skipped = []
+  for (const { fromGitHeader: _, ...f } of files) {
+    if (f.hunks.length || f.status !== 'modified') parsed.push({ ...f, language: languageOf(f.path) })
+    else skipped.push({ path: f.path, reason: f.binary ? 'binary' : 'no content change' })
+  }
+  return { isDiff: true, files: parsed, skipped }
 }
 
 /** One segment per hunk for the chosen side; the hunk header gives surrounding context. */
