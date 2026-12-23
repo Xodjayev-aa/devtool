@@ -84,7 +84,7 @@ function detectRemovedMethods({ file, next, added }, oldFns, newFns, add) {
         rule: 'method-removed', severity: 'high', category: 'api', breaking: true,
         title: target ? `Method ${code(`${owner}.${fn.name}`)} renamed to ${code(target)}` : `Method ${code(`${owner}.${fn.name}`)} removed`,
         detail: `Every ${code(`.${fn.name}()`)} call on ${code(owner)} stops working.`,
-        file: file.path, line: fn.line, before: fn.text, after: null,
+        file: file.path, line: fn.line, side: 'old', before: fn.text, after: null,
         subject: { type: 'symbol', file: file.path, name: fn.name }, meta: { name: fn.name, owner, member: true, replacement: target },
       })
     }
@@ -158,6 +158,7 @@ function detectSymbols(analysis, add) {
         : `Any module importing ${code(name)} from ${code(basename(file.path))} will fail.`,
       file: file.path,
       line: before.line,
+      side: 'old',
       before: before.text,
       after: target ? newExports.get(target).text : null,
       subject: { type: 'symbol', file: file.path, name },
@@ -271,7 +272,7 @@ function detectSymbols(analysis, add) {
     add({
       rule: 'file-deleted', severity: 'info', category: 'api', breaking: true,
       title: `${code(basename(file.path))} deleted`, detail: `It exported ${list([...oldExports.keys()])}; every importer breaks.`,
-      file: file.path, line: 1, subject: { type: 'file', file: file.path },
+      file: file.path, line: 1, side: 'old', subject: { type: 'file', file: file.path },
     })
   }
 }
@@ -318,7 +319,7 @@ function detectRoutes({ file, old, next }, add) {
       rule: 'route-removed', severity: 'critical', category: 'api', breaking: true,
       title: methodChange ? `${code(key)} changed method to ${methodOf(replacement)}` : `Endpoint ${code(key)} removed`,
       detail: `Clients calling it receive 404${methodChange ? '/405' : ''}.${replacement && !methodChange ? ` Likely replaced by ${code(replacement)}.` : ''}${lostAuth ? ` The replacement no longer uses ${list(route.middleware)}.` : ''}`,
-      file: file.path, line: route.line, before: route.text, after: next_?.text ?? null,
+      file: file.path, line: route.line, side: 'old', before: route.text, after: next_?.text ?? null,
       subject: { type: 'route', key }, meta: { replacement, middleware: route.middleware },
     })
   }
@@ -409,7 +410,7 @@ function detectRequestFields(key, old, next, base, add) {
         before: before.get(field).text, after: target.text, meta: { field, replacement, location: target.source },
       })
     } else {
-      add({ ...base, rule: 'request-field-removed', severity: 'low', category: 'api', line: before.get(field).line, title: `${code(key)} no longer reads ${code(field)}`, detail: 'Values sent by clients are silently ignored.', before: before.get(field).text, after: null, meta: { field } })
+      add({ ...base, rule: 'request-field-removed', severity: 'low', category: 'api', line: before.get(field).line, side: 'old', title: `${code(key)} no longer reads ${code(field)}`, detail: 'Values sent by clients are silently ignored.', before: before.get(field).text, after: null, meta: { field } })
     }
   }
   for (const field of added) {
@@ -475,7 +476,7 @@ function detectAuthTransport({ file, old, next }, add, { sources, analyses }) {
     detail: change.to === 'cookie'
       ? 'Bearer-token clients (mobile apps, service-to-service calls) get 401. Cookie auth also needs CSRF protection.'
       : 'Browser sessions relying on cookies get 401 until clients send a Bearer token.',
-    file: file.path, line: record?.line ?? 1,
+    file: file.path, line: record?.line ?? 1, side: change.to === 'cookie' ? 'new' : 'old',
     before: old.auth[0]?.text, after: next.auth[0]?.text,
     subject, meta: { ...change, cookie, guard },
   })
@@ -489,7 +490,7 @@ function detectAuthTransport({ file, old, next }, add, { sources, analyses }) {
     rule: 'cookie-parser-missing', severity: 'critical', category: 'config', breaking: true,
     title: `${code('cookieParser()')} is never registered`,
     detail: `${code(basename(app.path))} builds the Express app without cookie parsing, so ${code('req.cookies')} is undefined and every guarded request returns 401.`,
-    file: app.path, line: app.content.split('\n').findIndex((l) => /\bexpress\(\)/.test(l)) + 1,
+    side: 'context', file: app.path, line: app.content.split('\n').findIndex((l) => /\bexpress\(\)/.test(l)) + 1,
     before: app.content.split('\n').find((l) => /\bexpress\(\)/.test(l))?.trim(), after: null,
     subject: { type: 'file', file: app.path }, meta: { guard },
   })
@@ -559,7 +560,7 @@ function detectEnvironment(analyses, sources, add) {
     const item = before.get(name)
     add({
       rule: 'env-removed', severity: 'low', category: 'config', title: `${code(name)} is no longer read`, detail: 'Remove it from deployment config after rollout.',
-      file: item.file, line: item.line, before: item.text, after: null, subject: { type: 'env', name }, meta: { name, from: name },
+      file: item.file, line: item.line, side: 'old', before: item.text, after: null, subject: { type: 'env', name }, meta: { name, from: name },
     })
   }
 }
@@ -597,16 +598,18 @@ function manifestEntries(file, side) {
   const requirements = /requirements[\w-]*\.txt$/.test(file.path)
   const entries = new Map()
   for (const segment of segmentsOf(file, side)) {
-    let section = null
+    // A stack, because `overrides` and friends nest objects whose closing brace must not end them.
+    const sections = []
     for (const line of segment.lines) {
       if (requirements) {
         const match = line.text.match(/^\s*([A-Za-z0-9_.-]+)\s*(?:==|>=|~=)\s*([\w.*]+)/)
         if (match) entries.set(match[1].toLowerCase(), { version: match[2], line: line.no, text: line.text.trim() })
         continue
       }
-      const open = line.text.match(/^\s*"([\w]+)"\s*:\s*\{/)
-      if (open) section = /dependencies/i.test(open[1]) ? 'deps' : 'other'
-      else if (/^\s*\}/.test(line.text)) section = null
+      const open = line.text.match(/^\s*"([^"]+)"\s*:\s*\{\s*$/)
+      if (open) sections.push(/dependencies$/i.test(open[1]) ? 'deps' : 'other')
+      else if (/^\s*\}/.test(line.text)) sections.pop()
+      const section = sections.includes('other') ? 'other' : (sections.at(-1) ?? null)
       const match = line.text.match(/^\s*"((?:@[\w.-]+\/)?[\w.-]+)"\s*:\s*"((?:[\^~>=<\s]*v?\d[\w.*+-]*|\*|latest|workspace:|file:|npm:|git)[^"]*)"\s*,?\s*$/)
       if (!match || section === 'other' || (section === null && PACKAGE_META.has(match[1]))) continue
       entries.set(match[1], { version: match[2], line: line.no, text: line.text.trim() })
@@ -643,7 +646,7 @@ function detectDependencies({ file }, add) {
     })
   }
   for (const [name, prev] of before) {
-    if (!after.has(name)) add({ ...base(name), rule: 'dependency-removed', severity: 'medium', breaking: true, title: `Dependency ${code(name)} removed`, detail: 'Any remaining import of it fails at build or runtime.', line: prev.line, before: prev.text, after: null, meta: { name } })
+    if (!after.has(name)) add({ ...base(name), rule: 'dependency-removed', severity: 'medium', breaking: true, title: `Dependency ${code(name)} removed`, detail: 'Any remaining import of it fails at build or runtime.', line: prev.line, side: 'old', before: prev.text, after: null, meta: { name } })
   }
 }
 
@@ -684,7 +687,7 @@ function schemaFinding(op) {
   const [severity, breaking, title, detail] = spec
   return {
     rule: `schema-${op.codeOnly ? 'field-renamed' : op.kind}`, severity, breaking, category: 'data', title, detail,
-    file: op.file, line: op.line, before: op.statement, after: null,
+    file: op.file, line: op.line, side: op.side ?? 'new', before: op.statement, after: null,
     subject: { type: 'table', table: op.table ?? op.object ?? op.index, column: op.column }, meta: { op },
   }
 }
@@ -714,7 +717,7 @@ function detectSchema(analyses, add, { sources }) {
         const typed = [...models.values()].flatMap((m) => [...m.fields.values()].filter((f) => f.type === change.enumName).map((f) => f.name))
         const camel = change.enumName[0].toLowerCase() + change.enumName.slice(1)
         const lastWord = change.enumName.match(/[A-Z][a-z0-9]*$/)?.[0].toLowerCase() ?? camel
-        enumChanges.push({ ...change, file: file.path, fields: unique([...typed, camel, lastWord]) })
+        enumChanges.push({ ...change, file: file.path, side: 'old', fields: unique([...typed, camel, lastWord]) })
       }
     }
   }
@@ -724,19 +727,19 @@ function detectSchema(analyses, add, { sources }) {
     if (finding) add(finding)
   }
 
-  for (const { enumName, value, file, line, fields } of enumChanges) {
+  for (const { enumName, value, file, line, side, fields } of enumChanges) {
     add({
       rule: 'schema-drop-enum-value', severity: 'high', category: 'data', breaking: true,
       title: `Enum value ${code(`${enumName}.${value}`)} removed`,
       detail: 'The migration fails while any row still holds it, and code that writes it is rejected.',
-      file, line, before: value, after: null, subject: { type: 'file', file }, meta: { enumName, value, fields },
+      file, line, side, before: value, after: null, subject: { type: 'file', file }, meta: { enumName, value, fields },
     })
   }
 
   const unmigrated = [...prismaOps.filter((op) => op.kind !== 'add-constraint'), ...enumChanges]
   if (unmigrated.length && !hasMigration) {
-    const { file, line } = unmigrated[0]
-    add({ rule: 'schema-without-migration', severity: 'medium', category: 'data', title: 'Schema changed without a migration', detail: 'Deploying this leaves the database out of sync with the ORM client.', file, line, subject: { type: 'file', file } })
+    const { file, line, side = 'new' } = unmigrated[0]
+    add({ rule: 'schema-without-migration', severity: 'medium', category: 'data', title: 'Schema changed without a migration', detail: 'Deploying this leaves the database out of sync with the ORM client.', file, line, side, subject: { type: 'file', file } })
   }
 
   // Tables that new code queries but nothing before it did, and no migration creates.
@@ -889,7 +892,8 @@ function detectHygiene(analyses, findings, add) {
 
 export function detectFindings(analyses, sources) {
   const findings = []
-  const add = (finding) => findings.push({ breaking: false, meta: {}, ...finding })
+  // `side` says which version of the file `line` counts in, so a viewer can point at the right row.
+  const add = (finding) => findings.push({ breaking: false, meta: {}, side: 'new', ...finding })
   for (const analysis of analyses) {
     if (analysis.isTest || analysis.isGenerated) continue
     detectSymbols(analysis, add)

@@ -164,10 +164,11 @@ export function layoutGraph(graph, aspect = 1.6) {
   const positions = new Map(placed.map((n) => [n.id, n]))
 
   const both = new Set(edges.map((e) => `${e.from}>${e.to}`))
-  const routed = edges.map((e) => ({ ...e, path: edgePath(positions.get(e.from), positions.get(e.to), both.has(`${e.to}>${e.from}`) ? 0.16 : 0.07) }))
+  const route = (e, bend) => ({ ...e, bend, path: edgePath(positions.get(e.from), positions.get(e.to), bend) })
+  const routed = edges.map((e) => route(e, both.has(`${e.to}>${e.from}`) ? 0.16 : 0.07))
   const virtual = samePr
     .filter((e) => !both.has(`${e.from}>${e.to}`) && !both.has(`${e.to}>${e.from}`))
-    .map((e) => ({ ...e, path: edgePath(positions.get(e.from), positions.get(e.to), 0.03) }))
+    .map((e) => route(e, 0.03))
 
   const minX = Math.min(...placed.map((n) => n.x - n.w / 2))
   const maxX = Math.max(...placed.map((n) => n.x + n.w / 2))

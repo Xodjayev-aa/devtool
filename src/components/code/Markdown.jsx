@@ -1,3 +1,5 @@
+import { breakable } from '../ui.jsx'
+
 /**
  * Renders the subset of GitHub Markdown that the PR comment uses. Everything
  * becomes React text nodes, so pasted input can never inject HTML.
@@ -5,7 +7,7 @@
 function inline(text) {
   return text.split(/(\*\*[^*]+\*\*|`[^`]+`|_\(\+\d+ more\)_)/g).map((part, i) => {
     if (part.startsWith('**') && part.endsWith('**')) return <strong key={i} className="font-semibold text-zinc-100">{inline(part.slice(2, -2))}</strong>
-    if (part.startsWith('`') && part.endsWith('`')) return <code key={i} className="rounded bg-white/8 px-1 py-px font-mono text-[0.88em] break-all text-zinc-200">{part.slice(1, -1)}</code>
+    if (part.startsWith('`') && part.endsWith('`')) return <code key={i} className="rounded-[3px] border border-line px-1 font-mono text-[0.88em] break-words text-zinc-200">{breakable(part.slice(1, -1))}</code>
     if (part.startsWith('_(') && part.endsWith(')_')) return <em key={i} className="text-zinc-500">{part.slice(1, -1)}</em>
     return part
   })
@@ -47,7 +49,7 @@ function blocks(lines) {
             <thead>
               <tr>
                 {cells(head).map((c, j) => (
-                  <th key={j} className="border border-line bg-white/4 px-2 py-1 font-medium text-zinc-300">{inline(c)}</th>
+                  <th key={j} className="border border-line px-2 py-1 font-medium text-zinc-300">{inline(c)}</th>
                 ))}
               </tr>
             </thead>

@@ -1,3 +1,4 @@
+import { importChains } from './chains.js'
 import { parseDiff } from './diff.js'
 import { analyzeFile, applyMounts, detectFindings } from './detect.js'
 import { groupServices, parseContext, resolveImpact, routeIndex } from './impact.js'
@@ -48,7 +49,7 @@ function relabel(value, pairs) {
 
 export function analyze(diffText, contextText = '') {
   const started = performance.now()
-  const { files, isDiff } = parseDiff(diffText)
+  const { files, isDiff, skipped } = parseDiff(diffText)
   const analyses = files.map(analyzeFile)
   const context = parseContext(contextText)
   applyMounts(analyses, context)
@@ -88,7 +89,9 @@ export function analyze(diffText, contextText = '') {
   const result = {
     isDiff,
     files: files.map(({ path, oldPath, status, language, additions, deletions }) => ({ path, oldPath, status, language, additions, deletions })),
+    skipped,
     inventory: inventory(analyses),
+    chains: importChains(analyses, context, findings),
     findings,
     operations,
     consumers,

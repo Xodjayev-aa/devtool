@@ -1,0 +1,120 @@
+import { KeyRound, LoaderCircle, Sparkles } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { buildFixPrompt, generateFix, PROVIDERS } from '../../lib/ai.js'
+import CodeBlock from '../code/CodeBlock.jsx'
+import Markdown from '../code/Markdown.jsx'
+import { Button, CopyButton } from '../ui.jsx'
+
+/** Model output → prose and fenced code. Everything renders as text, never as HTML. */
+export function splitFences(text) {
+  const parts = []
+  const fence = /^```([\w+-]*)[^\n]*\n([\s\S]*?)(?:^```[ \t]*$|(?![\s\S]))/gm
+  let last = 0
+  for (const match of text.matchAll(fence)) {
+    if (match.index > last) parts.push({ prose: text.slice(last, match.index) })
+    parts.push({ code: match[2].replace(/\n$/, ''), language: match[1] || 'typescript' })
+    last = match.index + match[0].length
+  }
+  if (last < text.length) parts.push({ prose: text.slice(last) })
+  return parts.filter((p) => p.code !== undefined || p.prose.trim())
+}
+
+/** Per-finding AI requests for one analysis. Results survive tab switches. */
+export function useAiFixes(run, settings) {
+  const [states, setStates] = useState({})
+  const controllers = useRef(new Map())
+  useEffect(() => {
+    const active = controllers.current
+    return () => active.forEach((c) => c.abort())
+  }, [])
+
+  const update = (id, state) => setStates((all) => ({ ...all, [id]: state }))
+
+  const generate = useCallback(
+    async (finding) => {
+      controllers.current.get(finding.id)?.abort()
+      const controller = new AbortController()
+      controllers.current.set(finding.id, controller)
+      update(finding.id, { status: 'loading' })
+      try {
+        const { result, files, sources } = run
+        const file = files.find((f) => f.path === finding.file)
+        const prompt = buildFixPrompt({ finding, file, sources, consumers: result.consumers, fix: result.fixes.find((f) => f.findingId === finding.id) })
+        const answer = await generateFix(settings, prompt, { signal: controller.signal })
+        update(finding.id, { status: 'done', provider: settings.provider, ...answer })
+      } catch (error) {
+        if (error.name !== 'AbortError') update(finding.id, { status: 'error', error: error.message })
+      }
+    },
+    [run, settings],
+  )
+
+  const cancel = useCallback((id) => {
+    controllers.current.get(id)?.abort()
+    setStates(({ [id]: _, ...rest }) => rest)
+  }, [])
+
+  return { states, generate, cancel }
+}
+
+export default function AiFix({ finding, ai, settings, onOpenSettings }) {
+  const state = ai.states[finding.id]
+
+  if (!settings) {
+    return (
+      <Button variant="ghost" icon={KeyRound} onClick={onOpenSettings} className="!justify-start !px-1.5 text-zinc-500">
+        Set up AI fixes with your own API key
+      </Button>
+    )
+  }
+  if (!state || state.status === 'error') {
+    return (
+      <div className="space-y-1.5">
+        {state?.error && (
+          <p role="alert" className="rounded-md border border-rose-500/30 px-2 py-1.5 text-[12px] text-rose-300">
+            {state.error}
+          </p>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button icon={Sparkles} onClick={() => ai.generate(finding)}>
+            {state ? 'Try again' : 'Generate AI fix'}
+          </Button>
+          <span className="text-[11px] text-zinc-500">
+            Sends this hunk and its callers to {PROVIDERS[settings.provider].label}
+          </span>
+        </div>
+      </div>
+    )
+  }
+  if (state.status === 'loading') {
+    return (
+      <div className="flex items-center gap-2 text-[12px] text-zinc-400" role="status">
+        <LoaderCircle className="size-3.5 animate-spin" />
+        Asking {settings.model}…
+        <Button variant="ghost" onClick={() => ai.cancel(finding.id)} className="ml-auto">
+          Stop
+        </Button>
+      </div>
+    )
+  }
+  return (
+    <section aria-label="AI suggested fix" className="rounded-md border">
+      <header className="flex h-8 items-center gap-1.5 border-b pr-1 pl-2.5 text-[11.5px]">
+        <Sparkles className="size-3.5 text-zinc-400" />
+        <span className="min-w-0 truncate text-zinc-300">AI suggestion</span>
+        <span className="min-w-0 truncate font-mono text-[10.5px] text-zinc-500">{state.model}</span>
+        <CopyButton text={state.text} className="ml-auto" />
+        <Button variant="ghost" onClick={() => ai.generate(finding)} className="!h-6 !px-1.5">
+          Redo
+        </Button>
+      </header>
+      <div className="space-y-2 p-2.5">
+        {splitFences(state.text).map((part, i) =>
+          part.code !== undefined ? <CodeBlock key={i} code={part.code} language={part.language} maxHeight="max-h-80" /> : <Markdown key={i} source={part.prose.trim()} />,
+        )}
+        {state.truncated && <p className="text-[11px] text-rose-300">The answer was cut off at the length limit.</p>}
+        <p className="border-t pt-2 text-[11px] text-zinc-500">Generated by a model from a partial view of the code. Review and test before applying.</p>
+      </div>
+    </section>
+  )
+}
