@@ -1,8 +1,8 @@
-# BlastRadius
+# DiffGuard
 
 Point it at a pull request and see what it will break before you merge.
 
-It is a static web app: no BlastRadius server, no account. The analysis runs in a Web Worker in your browser.
+It is a static web app: no DiffGuard server, no account. The analysis runs in a Web Worker in your browser.
 
 ## Open a change
 

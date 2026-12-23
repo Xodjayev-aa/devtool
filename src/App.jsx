@@ -358,7 +358,7 @@ export default function App() {
           { id: 'next', section: 'Review', label: 'Next finding', icon: TriangleAlert, hint: 'J', run: () => stepFinding(1) },
           { id: 'fixes', section: 'Review', label: 'Open the fix checklist', icon: ListChecks, run: () => { setSelection(NO_SELECTION); setTab('fix'); reveal('inspector') } },
           { id: 'comment', section: 'Review', label: 'Copy PR comment', icon: Copy, keywords: 'markdown report', run: () => copyText(result.comment) },
-          { id: 'report', section: 'Review', label: 'Download report', icon: Download, keywords: 'markdown export', run: () => downloadText('blastradius-report.md', result.comment) },
+          { id: 'report', section: 'Review', label: 'Download report', icon: Download, keywords: 'markdown export', run: () => downloadText('diffguard-report.md', result.comment) },
         ]
       : []),
     { id: 'ai', section: 'Settings', label: 'AI fixes: set your API key', icon: Sparkles, keywords: 'anthropic openai model', run: () => setDialog('ai') },

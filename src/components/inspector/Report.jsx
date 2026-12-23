@@ -10,7 +10,7 @@ export default function Report({ comment }) {
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-10 shrink-0 items-center gap-1.5 border-b px-3">
         <Segmented label="Comment view" value={mode} onChange={setMode} items={[{ id: 'preview', label: 'Preview' }, { id: 'markdown', label: 'Markdown' }]} />
-        <Button variant="ghost" icon={Download} onClick={() => downloadText('blastradius-report.md', comment)} className="ml-auto" title="Download as Markdown" aria-label="Download report" />
+        <Button variant="ghost" icon={Download} onClick={() => downloadText('diffguard-report.md', comment)} className="ml-auto" title="Download as Markdown" aria-label="Download report" />
         <CopyButton text={comment} label="Copy comment" variant="primary" />
       </div>
       <div className="min-h-0 flex-1 overflow-auto p-3">

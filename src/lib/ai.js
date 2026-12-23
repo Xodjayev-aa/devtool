@@ -1,5 +1,6 @@
 // Optional AI fixes, using a key the user supplies. Requests go from this browser straight
-// to the provider; there is no BlastRadius server in between.
+// to the provider; there is no DiffGuard server in between.
+// The old app name, kept so that a remembered key survives the rename.
 const STORAGE_KEY = 'blastradius.ai'
 const MAX_HUNK_LINES = 160
 const MAX_PROMPT_CHARS = 16_000

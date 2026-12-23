@@ -78,7 +78,7 @@ describe.each(PRESETS.map((p) => p.id))('%s: report consistency', (id) => {
   })
 
   it('writes a PR comment that names every broken consumer', () => {
-    expect(result.comment).toMatch(/^## .*BlastRadius: Critical risk/)
+    expect(result.comment).toMatch(/^## .*DiffGuard: Critical risk/)
     for (const path of brokenConsumers(result)) expect(result.comment).toContain(path)
   })
 })
