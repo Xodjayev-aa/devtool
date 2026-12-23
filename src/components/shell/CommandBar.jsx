@@ -61,9 +61,9 @@ export default function CommandBar({ commands, busy, onCancel, onOpenPull, onHom
   return (
     <header className="relative z-30 flex h-12 shrink-0 items-center gap-2 border-b px-3">
       <h1 className="shrink-0 pr-1">
-        <button type="button" onClick={onHome} aria-label="BlastRadius, go to the start screen" title="Start screen" className="flex cursor-pointer items-center gap-2 rounded-md">
+        <button type="button" onClick={onHome} aria-label="DiffGuard, go to the start screen" title="Start screen" className="flex cursor-pointer items-center gap-2 rounded-md">
           <Logo />
-          <span className="hidden text-[13px] font-semibold tracking-[-0.01em] sm:block">BlastRadius</span>
+          <span className="hidden text-[13px] font-semibold tracking-[-0.01em] sm:block">DiffGuard</span>
         </button>
       </h1>
 

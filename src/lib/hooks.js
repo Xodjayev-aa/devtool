@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 
+// The old app name, kept so that saved preferences survive the rename.
 const PREFIX = 'blastradius.'
 
 /** State remembered between visits. Falls back to plain state when storage is unavailable. */
